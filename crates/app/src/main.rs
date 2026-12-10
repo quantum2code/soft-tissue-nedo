@@ -22,6 +22,7 @@ use crate::renderer::{heatmap_color, region_color, thickness_color, Renderer, Vi
 
 const HISTORY_LEN: usize = 120;
 const MAX_CACHE_FRAMES: usize = 360;
+const FIXED_SIM_DT: f32 = 1.0 / 60.0;
 
 #[derive(Clone)]
 struct CachedFrame {
@@ -294,8 +295,8 @@ impl App {
 
     fn bake_cache_loop(&mut self) {
         self.reset_sim();
-        let bake_fps = 60.0f32;
-        let dt = 1.0 / bake_fps;
+        let dt = FIXED_SIM_DT;
+        let bake_fps = 1.0 / dt;
         let total_dur = match self.motion_mode {
             MotionMode::JoyfulJump => self.clip_duration.max(0.5),
             MotionMode::VerticalBounce => 2.5,
@@ -306,7 +307,7 @@ impl App {
         cfg.dt = dt;
 
         for f in 0..n_frames {
-            self.sim_time = (f as f32) * dt;
+            self.sim_time = ((f + 1) as f32) * dt;
             let mats = self.sample_skin_matrices();
             let m = self.sim.step(&mats, &cfg);
             self.sim_cache.push(self.sim_time, &self.sim, m.clone());
@@ -314,6 +315,7 @@ impl App {
         }
         self.sim_cache.cursor = Some(0);
         self.sim_cache.loop_cached = true;
+        self.sim_time = self.sim_cache.frames[0].sim_time;
         self.playing = true;
     }
 
@@ -574,7 +576,7 @@ impl App {
                                 egui::pos2(playhead_x, bar_rect.top() - 1.0),
                                 egui::pos2(playhead_x, bar_rect.bottom() + 1.0),
                             ],
-                            egui::Stroke::new(2.0, egui::Color32::WHITE),
+                            egui::Stroke::new(2.0_f32, egui::Color32::WHITE),
                         );
                     } else {
                         ui.label(egui::RichText::new("No cached frames yet").small().weak());
@@ -1059,21 +1061,31 @@ impl ApplicationHandler for App {
                     self.sim_cache.cursor = None;
                 }
 
-                // Advance cached playback OR live real-time simulation
-                if let Some(cur) = self.sim_cache.cursor {
+                // Advance cached playback (time-synced with `speed`) OR live real-time simulation
+                if self.sim_cache.cursor.is_some() {
                     if self.playing && !self.sim_cache.frames.is_empty() {
-                        let next = cur + 1;
-                        if next < self.sim_cache.frames.len() {
-                            self.sim_cache.cursor = Some(next);
-                            self.sim_time = self.sim_cache.frames[next].sim_time;
-                            self.last_metrics = self.sim_cache.frames[next].metrics.clone();
-                        } else if self.sim_cache.loop_cached {
-                            self.sim_cache.cursor = Some(0);
-                            self.sim_time = self.sim_cache.frames[0].sim_time;
-                            self.last_metrics = self.sim_cache.frames[0].metrics.clone();
-                        } else {
-                            // Reached end of cache: seamlessly resume live simulation
-                            self.sim_cache.cursor = None;
+                        let first_t = self.sim_cache.frames[0].sim_time;
+                        let last_t = self.sim_cache.frames.last().unwrap().sim_time;
+                        self.sim_time += raw_dt * self.speed;
+                        if self.sim_time > last_t {
+                            if self.sim_cache.loop_cached {
+                                let span = (last_t - first_t).max(FIXED_SIM_DT);
+                                self.sim_time =
+                                    first_t + (self.sim_time - first_t).rem_euclid(span);
+                            } else {
+                                // Reached end of cache: seamlessly resume live simulation
+                                self.sim_time = last_t;
+                                self.sim_cache.cursor = None;
+                            }
+                        }
+                        if self.sim_cache.cursor.is_some() {
+                            let idx = self
+                                .sim_cache
+                                .frames
+                                .partition_point(|f| f.sim_time < self.sim_time)
+                                .min(self.sim_cache.frames.len() - 1);
+                            self.sim_cache.cursor = Some(idx);
+                            self.last_metrics = self.sim_cache.frames[idx].metrics.clone();
                         }
                     }
                 }
@@ -1081,11 +1093,9 @@ impl ApplicationHandler for App {
                 if self.sim_cache.cursor.is_none()
                     && (self.playing || self.step_once || self.poke_drag.is_some())
                 {
-                    let step_dt = if self.step_once {
-                        1.0 / 60.0
-                    } else {
-                        (raw_dt * self.speed).clamp(1.0 / 240.0, 1.0 / 30.0)
-                    };
+                    // Use the exact same fixed physics timestep `FIXED_SIM_DT` as `bake_cache_loop`
+                    // so live simulation and baked cache are bit-for-bit identical!
+                    let step_dt = FIXED_SIM_DT;
                     if self.playing || self.step_once {
                         self.sim_time += step_dt;
                     }
