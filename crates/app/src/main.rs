@@ -29,6 +29,7 @@ struct CachedFrame {
     sim_time: f32,
     positions: Vec<[f32; 3]>,
     displacements: Vec<f32>,
+    slides: Vec<f32>,
     strains: Vec<f32>,
     metrics: StepMetrics,
 }
@@ -68,6 +69,7 @@ impl SimCache {
             sim_time,
             positions: sim.positions().to_vec(),
             displacements: sim.displacements().to_vec(),
+            slides: sim.slide_distances().to_vec(),
             strains: sim.vertex_strains().to_vec(),
             metrics,
         });
@@ -79,7 +81,10 @@ impl SimCache {
 
     fn approx_mb(&self) -> f32 {
         if let Some(f) = self.frames.first() {
-            let per_frame = f.positions.len() * 12 + f.displacements.len() * 4 + f.strains.len() * 4;
+            let per_frame = f.positions.len() * 12
+                + f.displacements.len() * 4
+                + f.slides.len() * 4
+                + f.strains.len() * 4;
             (per_frame * self.frames.len()) as f32 / (1024.0 * 1024.0)
         } else {
             0.0
@@ -255,6 +260,7 @@ impl App {
                 gradient_norm: 0.0,
                 step_ms: 0.0,
                 max_displacement_cm: 0.0,
+                max_slide_cm: 0.0,
                 max_strain: 0.0,
                 inverted_tets: 0,
             },
@@ -698,6 +704,10 @@ impl App {
                                 .text("Dermal Membrane"),
                             );
                             ui.add(
+                                egui::Slider::new(&mut self.sim_config.fascia_slip, 0.0..=1.0)
+                                    .text("Fascia Slip (Skin Slide)"),
+                            );
+                            ui.add(
                                 egui::Slider::new(&mut self.sim_config.damping_scale, 0.1..=5.0)
                                     .logarithmic(true)
                                     .text("Damping"),
@@ -765,6 +775,10 @@ impl App {
                             ui.monospace(format!("{:.2} cm", self.last_metrics.max_displacement_cm));
                             ui.end_row();
 
+                            ui.label("Fascia Slide:");
+                            ui.monospace(format!("{:.2} cm", self.last_metrics.max_slide_cm));
+                            ui.end_row();
+
                             ui.label("Max Strain:");
                             ui.monospace(format!("{:.3}", self.last_metrics.max_strain));
                             ui.end_row();
@@ -817,9 +831,10 @@ impl App {
 fn draw_vis_legend(ui: &mut egui::Ui, vis_mode: VisMode) {
     match vis_mode {
         VisMode::Skin | VisMode::MeshShaded | VisMode::Wireframe => {}
-        VisMode::Displacement | VisMode::Strain | VisMode::Thickness => {
+        VisMode::Displacement | VisMode::FasciaSlide | VisMode::Strain | VisMode::Thickness => {
             let (left_lbl, right_lbl, is_thick) = match vis_mode {
                 VisMode::Displacement => ("0 cm", "3.5+ cm", false),
+                VisMode::FasciaSlide => ("0 cm", "2.5+ cm", false),
                 VisMode::Strain => ("0.0", "0.35+", false),
                 VisMode::Thickness => ("0 cm", "7.0+ cm", true),
                 _ => unreachable!(),
@@ -1164,6 +1179,7 @@ impl ApplicationHandler for App {
                         self.sim.model(),
                         &cached.positions,
                         &cached.displacements,
+                        &cached.slides,
                         &cached.strains,
                         self.vis_mode,
                         self.xray,

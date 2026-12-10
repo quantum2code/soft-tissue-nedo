@@ -18,17 +18,19 @@ pub enum VisMode {
     MeshShaded,
     Wireframe,
     Displacement,
+    FasciaSlide,
     Strain,
     Thickness,
     Region,
 }
 
 impl VisMode {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Skin,
         Self::MeshShaded,
         Self::Wireframe,
         Self::Displacement,
+        Self::FasciaSlide,
         Self::Strain,
         Self::Thickness,
         Self::Region,
@@ -40,6 +42,7 @@ impl VisMode {
             Self::MeshShaded => "Mesh Shading (Flat Clay)",
             Self::Wireframe => "Wireframe Only",
             Self::Displacement => "Displacement (cm)",
+            Self::FasciaSlide => "Fascia Slide (cm)",
             Self::Strain => "Strain (Von Mises)",
             Self::Thickness => "Tissue Thickness",
             Self::Region => "Anatomical Region",
@@ -683,18 +686,21 @@ impl Renderer {
             sim.model(),
             sim.positions(),
             sim.displacements(),
+            sim.slide_distances(),
             sim.vertex_strains(),
             vis_mode,
             xray,
         );
     }
 
-    /// Upload arbitrary position/displacement/strain buffers (e.g. from a cached sim frame).
+    /// Upload arbitrary position/displacement/slide/strain buffers (e.g. from a cached sim frame).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_meshes_from_slices(
         &mut self,
         model: &BakedSoftBody,
         positions: &[[f32; 3]],
         displacements: &[f32],
+        slides: &[f32],
         strains: &[f32],
         vis_mode: VisMode,
         xray: bool,
@@ -754,6 +760,11 @@ impl Renderer {
                     // Displacement in cm, mapped [0, 3.5 cm] -> blue..cyan..yellow..red
                     let disp_cm = displacements.get(v).copied().unwrap_or(0.0) * 100.0;
                     heatmap_color((disp_cm / 3.5).clamp(0.0, 1.0))
+                }
+                VisMode::FasciaSlide => {
+                    // Inner superficial-fascia tangential glide in cm, mapped [0, 2.5 cm]
+                    let slide_cm = slides.get(v).copied().unwrap_or(0.0) * 100.0;
+                    heatmap_color((slide_cm / 2.5).clamp(0.0, 1.0))
                 }
                 VisMode::Strain => {
                     // Von Mises strain mapped [0, 0.35]

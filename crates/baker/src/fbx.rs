@@ -368,6 +368,7 @@ pub struct FbxBakedData {
     pub animations: Vec<AnimationClip>,
     pub avg_weight_match_mm: f32,
     pub max_weight_match_mm: f32,
+    #[allow(dead_code)]
     pub duration_sec: f32,
 }
 

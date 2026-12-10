@@ -98,9 +98,6 @@ fn main() -> Result<()> {
     baked.save_to_file(&output_path)?;
     let file_size_mb = std::fs::metadata(&output_path)?.len() as f64 / (1024.0 * 1024.0);
 
-    let num_frames = baked.animations.first().map(|c| c.frames.len()).unwrap_or(0);
-    let fps = baked.animations.first().map(|c| c.fps).unwrap_or(30.0);
-
     println!("\n=== Soft-Tissue Human Bake Summary ===");
     println!(
         "Surface vertices (per layer): {} (total verts: {})",

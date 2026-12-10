@@ -1,3 +1,4 @@
+use crate::fascia::SlidingFascia;
 use crate::fem::{
     enforce_penetration_constraints, enforce_penetration_constraints_tracked, solve_spd_3x3,
     vertex_grad_hess, FemMesh, TetPrevState,
@@ -306,6 +307,172 @@ impl VbdSolver {
             );
 
             x_prev_iter.copy_from_slice(&x_before_sweep);
+        }
+    }
+
+    /// Run `iterations` VBD iterations with Chebyshev acceleration AND sliding superficial-fascia
+    /// inner boundary coupling (local mesh-walk surface projection + tangential fascial tether).
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_with_fascia(
+        &self,
+        mesh: &FemMesh,
+        fascia: &mut SlidingFascia,
+        x: &mut [Vec3],
+        x_tilde: &[Vec3],
+        core_x: &[Vec3],
+        core_normals: &[Vec3],
+        prev_tets: Option<&[TetPrevState]>,
+        dt: f32,
+        iterations: usize,
+        stiffness_scale: f32,
+        damping_scale: f32,
+        core_penetration_eps: f32,
+        floor_y: f32,
+        chebyshev_rho: f32,
+        fascia_slip: f32,
+    ) {
+        if fascia_slip <= 1e-4 || fascia.sliding_verts.is_empty() {
+            self.solve_accelerated(
+                mesh,
+                x,
+                x_tilde,
+                prev_tets,
+                core_normals,
+                dt,
+                iterations,
+                stiffness_scale,
+                damping_scale,
+                core_penetration_eps,
+                floor_y,
+                chebyshev_rho,
+            );
+            return;
+        }
+
+        let rho = chebyshev_rho.clamp(0.0, 0.96);
+        let use_cheb = rho > 1e-4 && iterations > 1;
+        let max_step_sq = self.max_step * self.max_step;
+        let inner_max_step = (self.max_step * 0.4).max(0.015);
+        let inner_max_step_sq = inner_max_step * inner_max_step;
+        let rho2 = rho * rho;
+        let mut omega = 1.0f32;
+        let mut x_prev_iter = x.to_vec();
+        let mut x_before_sweep = x.to_vec();
+        let mut collided = vec![false; x.len()];
+
+        for iter in 0..iterations {
+            if use_cheb {
+                x_before_sweep.copy_from_slice(x);
+            }
+
+            // 1. Solve outer unpinned skin vertices (parallel graph-colored VBD)
+            for group in &self.color_groups {
+                let updates: Vec<(usize, Vec3)> = group
+                    .par_iter()
+                    .map(|&v| {
+                        let (g, h) = vertex_grad_hess(
+                            mesh,
+                            v,
+                            x,
+                            x_tilde,
+                            prev_tets,
+                            dt,
+                            stiffness_scale,
+                            damping_scale,
+                        );
+                        let mut dx = solve_spd_3x3(h, -g);
+                        let len2 = dx.length_squared();
+                        if len2 > max_step_sq {
+                            dx *= self.max_step / len2.sqrt();
+                        }
+                        (v, x[v] + dx)
+                    })
+                    .collect();
+
+                for (v, new_pos) in updates {
+                    x[v] = new_pos;
+                }
+            }
+
+            // 2. Solve sliding inner fascia vertices (parallel graph-colored VBD)
+            for group in &fascia.color_groups {
+                let updates: Vec<(usize, Vec3)> = group
+                    .par_iter()
+                    .map(|&v| {
+                        let (g, h) = fascia.vertex_grad_hess(
+                            mesh,
+                            v,
+                            x,
+                            x_tilde,
+                            core_x,
+                            prev_tets,
+                            dt,
+                            stiffness_scale,
+                            damping_scale,
+                            fascia_slip,
+                        );
+                        let mut dx = solve_spd_3x3(h, -g);
+                        let len2 = dx.length_squared();
+                        if len2 > inner_max_step_sq {
+                            dx *= inner_max_step / len2.sqrt();
+                        }
+                        (v, x[v] + dx)
+                    })
+                    .collect();
+
+                for (v, new_pos) in updates {
+                    x[v] = new_pos;
+                }
+            }
+
+            // 3. Collision-safe Chebyshev acceleration on outer skin vertices
+            if use_cheb {
+                omega = if iter == 0 {
+                    1.0
+                } else if iter == 1 {
+                    2.0 / (2.0 - rho2)
+                } else {
+                    4.0 / (4.0 - rho2 * omega)
+                };
+
+                if iter >= 1 && omega > 1.0 {
+                    let alpha = omega - 1.0;
+                    for &v in &mesh.unpinned_verts {
+                        if !collided[v] {
+                            let delta = x[v] - x_prev_iter[v];
+                            let extra = delta * alpha;
+                            let extra_len2 = extra.length_squared();
+                            let clamped_extra = if extra_len2 > max_step_sq {
+                                extra * (self.max_step / extra_len2.sqrt())
+                            } else {
+                                extra
+                            };
+                            x[v] += clamped_extra;
+                        }
+                    }
+                }
+            }
+
+            // 4. Strictly project sliding inner vertices back onto the skinned core surface
+            //    (every 2nd iteration + final iteration; stiff normal penalty holds tangent plane in between)
+            if iter % 2 == 1 || iter + 1 == iterations {
+                fascia.project_onto_core(x, core_x, core_normals);
+            }
+
+            // 5. Enforce outer skin non-penetration against the slid inner boundary + floor
+            enforce_penetration_constraints_tracked(
+                x,
+                mesh.num_surface_verts,
+                &mesh.is_pinned,
+                &fascia.anchor_normal,
+                core_penetration_eps,
+                floor_y,
+                &mut collided,
+            );
+
+            if use_cheb {
+                x_prev_iter.copy_from_slice(&x_before_sweep);
+            }
         }
     }
 }

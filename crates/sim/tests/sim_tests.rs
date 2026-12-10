@@ -635,3 +635,134 @@ fn test_dermal_membrane_fd_and_chebyshev_vbd_presets() {
         );
     }
 }
+
+#[test]
+fn test_sliding_fascia_contact_and_glide() {
+    use soft_sim::fascia::{closest_point_on_triangle, SlidingFascia};
+
+    // 1. Closest-point-on-triangle sanity (interior, edge, vertex)
+    let a = Vec3::new(0.0, 0.2, 0.0);
+    let b = Vec3::new(0.1, 0.2, 0.0);
+    let c = Vec3::new(0.0, 0.2, 0.1);
+    let (q_int, bary_int, _) = closest_point_on_triangle(Vec3::new(0.02, 0.35, 0.03), a, b, c);
+    assert!((q_int - Vec3::new(0.02, 0.2, 0.03)).length() < 1e-6);
+    assert!((bary_int[0] + bary_int[1] + bary_int[2] - 1.0).abs() < 1e-5);
+    let (q_vert, _, _) = closest_point_on_triangle(Vec3::new(-0.05, 0.25, -0.05), a, b, c);
+    assert!((q_vert - a).length() < 1e-6);
+
+    // 2. Finite-difference gradient check on SlidingFascia::vertex_grad_hess (contact + tangent tether)
+    let model = make_synthetic_soft_body();
+    let mesh = FemMesh::from_baked(&model);
+    let fascia = SlidingFascia::new(&model, &mesh);
+    assert!(
+        !fascia.sliding_verts.is_empty(),
+        "Synthetic Abdomen prism should have sliding inner vertices"
+    );
+
+    let core_x: Vec<Vec3> = model.rest_positions[..model.num_surface_verts]
+        .iter()
+        .map(|&p| Vec3::from_array(p))
+        .collect();
+    let mut x: Vec<Vec3> = model
+        .rest_positions
+        .iter()
+        .map(|&p| Vec3::from_array(p))
+        .collect();
+    let x_tilde = x.clone();
+    let v = fascia.sliding_verts[0];
+    // Perturb both tangentially (X/Z) and slightly off-plane (Y)
+    x[v] += Vec3::new(0.012, 0.002, -0.006);
+
+    let dt = 1.0 / 60.0;
+    let slip = 0.75;
+    let (g, h) = fascia.vertex_grad_hess(
+        &mesh,
+        v,
+        &x,
+        &x_tilde,
+        &core_x,
+        None,
+        dt,
+        1.0,
+        0.0,
+        slip,
+    );
+    // Verify Hessian symmetry
+    let h_asym = (h - h.transpose())
+        .abs()
+        .to_cols_array()
+        .into_iter()
+        .fold(0.0f32, f32::max);
+    assert!(h_asym < 1e-3, "Fascia Hessian not symmetric: {h_asym}");
+
+    let total_e = |pos: &[Vec3]| -> f64 {
+        let inv_h2 = 1.0 / (dt * dt);
+        let e_in = 0.5
+            * (mesh.masses[v] as f64)
+            * (inv_h2 as f64)
+            * ((pos[v] - x_tilde[v]).length_squared() as f64);
+        let e_tets: f64 = mesh.vert_tets[v]
+            .iter()
+            .map(|&(ti, _)| tet_energy(pos, &mesh.tets[ti], None, 1.0, 0.0, dt) as f64)
+            .sum();
+        let e_f = fascia.energy(&mesh, pos, &core_x, slip);
+        e_in + e_tets + e_f
+    };
+
+    let eps = 1e-4f32;
+    for axis in 0..3 {
+        let mut dir = Vec3::ZERO;
+        dir[axis] = eps;
+        let mut xp = x.clone();
+        let mut xm = x.clone();
+        xp[v] += dir;
+        xm[v] -= dir;
+        let fd_g = ((total_e(&xp) - total_e(&xm)) / (2.0 * eps as f64)) as f32;
+        let denom = g[axis].abs().max(fd_g.abs()).max(1e-3);
+        assert!(
+            (g[axis] - fd_g).abs() / denom < 2e-2,
+            "Fascia grad axis {axis} mismatch: analytic={}, fd={fd_g}",
+            g[axis]
+        );
+    }
+
+    // 3. End-to-end tangential poke: bonded (slip=0) vs sliding (slip=0.8)
+    let model_arc = Arc::new(model);
+    let mats = vec![glam::Mat4::IDENTITY];
+
+    let mut sim_bonded = SoftTissueSim::new(model_arc.clone());
+    let cfg_bonded = SimConfig {
+        solver: SolverKind::Vbd,
+        fascia_slip: 0.0,
+        ..Default::default()
+    };
+    sim_bonded.step(&mats, &cfg_bonded);
+    sim_bonded.apply_poke_impulse(Vec3::new(0.05, 0.25, 0.05), Vec3::new(1.5, 0.0, 0.5), 0.2);
+    let m_bonded = sim_bonded.step(&mats, &cfg_bonded);
+    assert_eq!(m_bonded.max_slide_cm, 0.0);
+
+    let mut sim_slide = SoftTissueSim::new(model_arc);
+    let cfg_slide = SimConfig {
+        solver: SolverKind::Vbd,
+        fascia_slip: 0.85,
+        ..Default::default()
+    };
+    sim_slide.step(&mats, &cfg_slide);
+    sim_slide.apply_poke_impulse(Vec3::new(0.05, 0.25, 0.05), Vec3::new(1.5, 0.0, 0.5), 0.2);
+    let m_slide = sim_slide.step(&mats, &cfg_slide);
+    assert!(
+        m_slide.max_slide_cm > 0.05,
+        "Expected tangential fascia slide > 0.05 cm under poke, got {:.4} cm",
+        m_slide.max_slide_cm
+    );
+    assert_eq!(m_slide.inverted_tets, 0, "Sliding fascia caused tet inversions");
+    // Verify all inner vertices remained strictly on the y = 0.20 core surface
+    for i in 0..4 {
+        let p = sim_slide.positions()[i];
+        assert!(
+            (p[1] - 0.20).abs() < 1e-4,
+            "Inner vertex {i} left core surface plane y=0.20: y={}",
+            p[1]
+        );
+    }
+}
