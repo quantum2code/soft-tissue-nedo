@@ -679,14 +679,30 @@ impl Renderer {
     /// Recompute smooth per-vertex normals and visualization colors for both
     /// the outer skin and inner kinematic core, then upload to GPU buffers.
     pub fn update_meshes(&mut self, sim: &SoftTissueSim, vis_mode: VisMode, xray: bool) {
-        let model = sim.model();
+        self.update_meshes_from_slices(
+            sim.model(),
+            sim.positions(),
+            sim.displacements(),
+            sim.vertex_strains(),
+            vis_mode,
+            xray,
+        );
+    }
+
+    /// Upload arbitrary position/displacement/strain buffers (e.g. from a cached sim frame).
+    pub fn update_meshes_from_slices(
+        &mut self,
+        model: &BakedSoftBody,
+        positions: &[[f32; 3]],
+        displacements: &[f32],
+        strains: &[f32],
+        vis_mode: VisMode,
+        xray: bool,
+    ) {
         let n = model.num_surface_verts;
         if n == 0 {
             return;
         }
-        let positions = sim.positions();
-        let displacements = sim.displacements();
-        let strains = sim.vertex_strains();
 
         // 1. Recompute smooth normals for outer skin
         self.outer_normals_cpu.fill(Vec3::ZERO);

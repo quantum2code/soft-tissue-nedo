@@ -21,6 +21,70 @@ use crate::camera::{ray_triangle_intersect, OrbitCamera};
 use crate::renderer::{heatmap_color, region_color, thickness_color, Renderer, VisMode};
 
 const HISTORY_LEN: usize = 120;
+const MAX_CACHE_FRAMES: usize = 360;
+
+#[derive(Clone)]
+struct CachedFrame {
+    sim_time: f32,
+    positions: Vec<[f32; 3]>,
+    displacements: Vec<f32>,
+    strains: Vec<f32>,
+    metrics: StepMetrics,
+}
+
+#[derive(Default)]
+struct SimCache {
+    frames: Vec<CachedFrame>,
+    /// `Some(idx)` when viewing/scrubbing a cached frame; `None` when running live at head.
+    cursor: Option<usize>,
+    /// When true and cache has frames, Play loops within cached frames instead of simulating past the end.
+    loop_cached: bool,
+    /// Automatically record newly simulated frames into cache while playing.
+    auto_cache: bool,
+}
+
+impl SimCache {
+    fn new() -> Self {
+        Self {
+            frames: Vec::new(),
+            cursor: None,
+            loop_cached: false,
+            auto_cache: true,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.frames.clear();
+        self.cursor = None;
+    }
+
+    fn push(&mut self, sim_time: f32, sim: &SoftTissueSim, metrics: StepMetrics) {
+        if self.frames.len() >= MAX_CACHE_FRAMES {
+            // Ring-drop oldest frame to cap RAM (~240 MB max at 360 frames)
+            self.frames.remove(0);
+        }
+        self.frames.push(CachedFrame {
+            sim_time,
+            positions: sim.positions().to_vec(),
+            displacements: sim.displacements().to_vec(),
+            strains: sim.vertex_strains().to_vec(),
+            metrics,
+        });
+    }
+
+    fn active_frame(&self) -> Option<&CachedFrame> {
+        self.cursor.and_then(|idx| self.frames.get(idx))
+    }
+
+    fn approx_mb(&self) -> f32 {
+        if let Some(f) = self.frames.first() {
+            let per_frame = f.positions.len() * 12 + f.displacements.len() * 4 + f.strains.len() * 4;
+            (per_frame * self.frames.len()) as f32 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotionMode {
@@ -113,8 +177,9 @@ struct App {
     xray_alpha: f32,
 
     playing: bool,
-    scrub_pending: bool,
     step_once: bool,
+    bake_requested: bool,
+    sim_cache: SimCache,
     speed: f32,
     sim_time: f32,
     clip_duration: f32,
@@ -178,8 +243,9 @@ impl App {
             xray: false,
             xray_alpha: 0.36,
             playing: true,
-            scrub_pending: false,
             step_once: false,
+            bake_requested: false,
+            sim_cache: SimCache::new(),
             speed: 1.0,
             sim_time: 0.0,
             clip_duration,
@@ -221,8 +287,34 @@ impl App {
     fn reset_sim(&mut self) {
         self.sim_time = 0.0;
         self.sim.reset();
+        self.sim_cache.clear();
         self.disp_history.clear();
         self.energy_history.clear();
+    }
+
+    fn bake_cache_loop(&mut self) {
+        self.reset_sim();
+        let bake_fps = 60.0f32;
+        let dt = 1.0 / bake_fps;
+        let total_dur = match self.motion_mode {
+            MotionMode::JoyfulJump => self.clip_duration.max(0.5),
+            MotionMode::VerticalBounce => 2.5,
+            MotionMode::Static => 1.5,
+        };
+        let n_frames = ((total_dur * bake_fps).round() as usize).clamp(30, MAX_CACHE_FRAMES);
+        let mut cfg = self.sim_config.clone();
+        cfg.dt = dt;
+
+        for f in 0..n_frames {
+            self.sim_time = (f as f32) * dt;
+            let mats = self.sample_skin_matrices();
+            let m = self.sim.step(&mats, &cfg);
+            self.sim_cache.push(self.sim_time, &self.sim, m.clone());
+            self.last_metrics = m;
+        }
+        self.sim_cache.cursor = Some(0);
+        self.sim_cache.loop_cached = true;
+        self.playing = true;
     }
 
     /// Raycast against outer skin triangles and return `(hit_pos, distance)` of closest hit.
@@ -413,42 +505,121 @@ impl App {
                     });
 
                     ui.add(egui::Slider::new(&mut self.speed, 0.05..=2.5).text("Speed"));
-                    let scrub_max = match self.motion_mode {
-                        MotionMode::JoyfulJump => self.clip_duration.max(0.1),
-                        MotionMode::VerticalBounce => 4.0,
-                        MotionMode::Static => 1.0,
-                    };
-                    let clip_fps = self
-                        .sim
-                        .model()
-                        .animations
-                        .first()
-                        .map(|c| c.fps.max(1.0))
-                        .unwrap_or(30.0);
-                    let total_frames = (scrub_max * clip_fps).round().max(1.0) as usize;
-                    let mut t_ui = self.sim_time.rem_euclid(scrub_max);
-                    let cur_frame = ((t_ui * clip_fps).round() as usize).min(total_frames);
-                    let slider_resp = ui.add(
-                        egui::Slider::new(&mut t_ui, 0.0..=scrub_max)
-                            .text(format!("Time (f {cur_frame}/{total_frames})"))
-                            .fixed_decimals(2),
-                    );
-                    if slider_resp.changed() || slider_resp.dragged() {
-                        self.sim_time = t_ui;
-                        self.scrub_pending = true;
-                    }
+
+                    ui.separator();
+
+                    // --- Sim Cache Timeline (Houdini-style) ---
+                    let cache_len = self.sim_cache.frames.len();
                     ui.horizontal(|ui| {
-                        let frame_dt = 1.0 / clip_fps;
-                        if ui.button("<< -1f").clicked() {
+                        ui.label(egui::RichText::new("Sim Cache Timeline").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(idx) = self.sim_cache.cursor {
+                                ui.label(
+                                    egui::RichText::new(format!("[CACHED {}/{}]", idx + 1, cache_len))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(90, 190, 255)),
+                                );
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!("[LIVE | {}f]", cache_len))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(100, 225, 130)),
+                                );
+                            }
+                        });
+                    });
+
+                    if cache_len > 0 {
+                        let max_idx = cache_len - 1;
+                        let mut cur_idx = self.sim_cache.cursor.unwrap_or(max_idx).min(max_idx);
+                        let t_cur = self.sim_cache.frames[cur_idx].sim_time;
+                        let slider_resp = ui.add(
+                            egui::Slider::new(&mut cur_idx, 0..=max_idx)
+                                .text(format!("{t_cur:.2}s")),
+                        );
+                        if slider_resp.changed() || slider_resp.dragged() {
                             self.playing = false;
-                            self.sim_time = (self.sim_time - frame_dt).rem_euclid(scrub_max);
-                            self.scrub_pending = true;
+                            self.sim_cache.cursor = Some(cur_idx);
+                            self.sim_time = self.sim_cache.frames[cur_idx].sim_time;
+                            self.last_metrics = self.sim_cache.frames[cur_idx].metrics.clone();
+                        }
+
+                        // Houdini-style blue cache progress bar
+                        let bar_size = egui::vec2(ui.available_width().max(120.0), 6.0);
+                        let (bar_rect, _) = ui.allocate_exact_size(bar_size, egui::Sense::hover());
+                        let painter = ui.painter();
+                        painter.rect_filled(
+                            bar_rect,
+                            2.0,
+                            egui::Color32::from_rgba_unmultiplied(30, 35, 45, 220),
+                        );
+                        let fill_frac = (cache_len as f32 / MAX_CACHE_FRAMES as f32).clamp(0.0, 1.0);
+                        let fill_rect = egui::Rect::from_min_max(
+                            bar_rect.min,
+                            egui::pos2(
+                                bar_rect.left() + bar_rect.width() * fill_frac,
+                                bar_rect.bottom(),
+                            ),
+                        );
+                        painter.rect_filled(
+                            fill_rect,
+                            2.0,
+                            egui::Color32::from_rgb(55, 150, 235),
+                        );
+                        let playhead_x = bar_rect.left()
+                            + bar_rect.width()
+                                * ((cur_idx as f32 + 0.5) / MAX_CACHE_FRAMES as f32).clamp(0.0, 1.0);
+                        painter.line_segment(
+                            [
+                                egui::pos2(playhead_x, bar_rect.top() - 1.0),
+                                egui::pos2(playhead_x, bar_rect.bottom() + 1.0),
+                            ],
+                            egui::Stroke::new(2.0, egui::Color32::WHITE),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("No cached frames yet").small().weak());
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui.button("<< -1f").clicked() && cache_len > 0 {
+                            self.playing = false;
+                            let cur = self.sim_cache.cursor.unwrap_or(cache_len - 1);
+                            let prev = cur.saturating_sub(1);
+                            self.sim_cache.cursor = Some(prev);
+                            self.sim_time = self.sim_cache.frames[prev].sim_time;
+                            self.last_metrics = self.sim_cache.frames[prev].metrics.clone();
                         }
                         if ui.button("+1f >>").clicked() {
                             self.playing = false;
-                            self.sim_time = (self.sim_time + frame_dt).rem_euclid(scrub_max);
-                            self.step_once = true;
+                            if let Some(cur) = self.sim_cache.cursor {
+                                if cur + 1 < cache_len {
+                                    let next = cur + 1;
+                                    self.sim_cache.cursor = Some(next);
+                                    self.sim_time = self.sim_cache.frames[next].sim_time;
+                                    self.last_metrics = self.sim_cache.frames[next].metrics.clone();
+                                } else {
+                                    self.sim_cache.cursor = None;
+                                    self.step_once = true;
+                                }
+                            } else {
+                                self.step_once = true;
+                            }
                         }
+                        if ui.button("Bake Loop").clicked() {
+                            self.bake_requested = true;
+                        }
+                        if ui.button("Clear").clicked() {
+                            self.sim_cache.clear();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.sim_cache.auto_cache, "Auto-Cache");
+                        ui.checkbox(&mut self.sim_cache.loop_cached, "Loop Cache");
+                        ui.label(
+                            egui::RichText::new(format!("{:.0} MB", self.sim_cache.approx_mb()))
+                                .small()
+                                .weak(),
+                        );
                     });
 
                     ui.separator();
@@ -877,30 +1048,59 @@ impl ApplicationHandler for App {
                 let inst_fps = 1.0 / raw_dt;
                 self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
-                // Advance simulation (or snap cleanly on timeline scrub / single-frame step)
-                if self.playing && !self.scrub_pending {
-                    self.sim_time += raw_dt * self.speed;
+                // Handle one-click Bake Loop request
+                if self.bake_requested {
+                    self.bake_requested = false;
+                    self.bake_cache_loop();
                 }
-                let skin_mats = self.sample_skin_matrices();
-                if self.scrub_pending {
-                    // Reset velocity state so scrubbing to an arbitrary frame snaps cleanly
-                    // without inducing a teleportation velocity spike, then pose to `sim_time`.
-                    self.sim.reset();
-                    let mut cfg = self.sim_config.clone();
-                    cfg.dt = 1.0 / 60.0;
-                    self.last_metrics = self.sim.step(&skin_mats, &cfg);
-                    self.scrub_pending = false;
-                } else if self.playing || self.step_once || self.poke_drag.is_some() {
-                    let mut cfg = self.sim_config.clone();
-                    cfg.dt = if self.step_once {
-                        1.0 / 30.0
+
+                // If user pokes the mesh while viewing a cached frame, jump back to live sim
+                if self.poke_drag.is_some() && self.sim_cache.cursor.is_some() {
+                    self.sim_cache.cursor = None;
+                }
+
+                // Advance cached playback OR live real-time simulation
+                if let Some(cur) = self.sim_cache.cursor {
+                    if self.playing && !self.sim_cache.frames.is_empty() {
+                        let next = cur + 1;
+                        if next < self.sim_cache.frames.len() {
+                            self.sim_cache.cursor = Some(next);
+                            self.sim_time = self.sim_cache.frames[next].sim_time;
+                            self.last_metrics = self.sim_cache.frames[next].metrics.clone();
+                        } else if self.sim_cache.loop_cached {
+                            self.sim_cache.cursor = Some(0);
+                            self.sim_time = self.sim_cache.frames[0].sim_time;
+                            self.last_metrics = self.sim_cache.frames[0].metrics.clone();
+                        } else {
+                            // Reached end of cache: seamlessly resume live simulation
+                            self.sim_cache.cursor = None;
+                        }
+                    }
+                }
+
+                if self.sim_cache.cursor.is_none()
+                    && (self.playing || self.step_once || self.poke_drag.is_some())
+                {
+                    let step_dt = if self.step_once {
+                        1.0 / 60.0
                     } else {
                         (raw_dt * self.speed).clamp(1.0 / 240.0, 1.0 / 30.0)
                     };
+                    if self.playing || self.step_once {
+                        self.sim_time += step_dt;
+                    }
                     self.step_once = false;
+
+                    let skin_mats = self.sample_skin_matrices();
+                    let mut cfg = self.sim_config.clone();
+                    cfg.dt = step_dt;
                     let metrics = self.sim.step(&skin_mats, &cfg);
                     let max_disp = metrics.max_displacement_cm;
                     let energy = metrics.incremental_potential;
+
+                    if self.sim_cache.auto_cache {
+                        self.sim_cache.push(self.sim_time, &self.sim, metrics.clone());
+                    }
                     self.last_metrics = metrics;
 
                     if self.disp_history.len() >= HISTORY_LEN {
@@ -914,13 +1114,24 @@ impl ApplicationHandler for App {
                     self.energy_history.push_back(energy);
                 }
 
-                // Update GPU mesh vertices & render frame
+                // Update GPU mesh vertices (from active cached frame if scrubbed, else live sim)
                 let Some(mut gpu) = self.gpu.take() else {
                     return;
                 };
 
-                gpu.renderer
-                    .update_meshes(&self.sim, self.vis_mode, self.xray);
+                if let Some(cached) = self.sim_cache.active_frame() {
+                    gpu.renderer.update_meshes_from_slices(
+                        self.sim.model(),
+                        &cached.positions,
+                        &cached.displacements,
+                        &cached.strains,
+                        self.vis_mode,
+                        self.xray,
+                    );
+                } else {
+                    gpu.renderer
+                        .update_meshes(&self.sim, self.vis_mode, self.xray);
+                }
 
                 let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
                 let egui_ctx = gpu.egui_ctx.clone();
