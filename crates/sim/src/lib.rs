@@ -45,14 +45,14 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             solver: SolverKind::Vbd,
-            preset: CapturePreset::Kim2017Dyna,
+            preset: CapturePreset::default(),
             dt: 1.0 / 60.0,
             substeps: 2,
             iterations: 8,
             stiffness_scale: 1.0,
             damping_scale: 1.0,
             dermal_membrane_scale: 1.0,
-            chebyshev_rho: 0.85,
+            chebyshev_rho: 0.80,
             adaptive_init: true,
             gravity_preload_compensation: true,
             gravity: [0.0, -9.81, 0.0],

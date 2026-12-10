@@ -3,6 +3,9 @@ Cargo.lock
 *.bin
 *.softbody
 *.npz
+*.hdf5
+*.h5
+data/
 .DS_Store
 __pycache__/
 *.pyc
