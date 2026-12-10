@@ -115,15 +115,17 @@ fn fs_flat(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     color += base_color * key_col * key_ndotl * 0.92 + key_col * key_spec;
 
     let fill_dir = normalize(vec3<f32>(-0.78, 0.32, 0.42));
-    let fill_col = vec3<f32>(0.48, 0.60, 0.78);
+    let fill_col = vec3<f32>(0.54, 0.66, 0.84);
     let fill_ndotl = max(dot(n, fill_dir), 0.0);
-    color += base_color * fill_col * fill_ndotl * 0.40;
+    let fill_half = normalize(fill_dir + v);
+    let fill_spec = pow(max(dot(n, fill_half), 0.0), shininess * 0.75) * spec_strength * 0.42 * step(0.0, fill_ndotl);
+    color += base_color * fill_col * fill_ndotl * 0.44 + fill_col * fill_spec;
 
     let rim_dir = normalize(vec3<f32>(-0.22, 0.60, -0.88));
-    let rim_col = vec3<f32>(0.85, 0.92, 1.00);
+    let rim_col = vec3<f32>(0.86, 0.92, 1.00);
     let rim_ndotl = max(dot(n, rim_dir), 0.0);
-    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0);
-    color += base_color * rim_col * rim_ndotl * 0.28 + rim_col * fresnel * rim_strength;
+    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.2);
+    color += base_color * rim_col * rim_ndotl * 0.30 + rim_col * fresnel * rim_strength;
 
     let ground_ao = mix(0.76, 1.0, smoothstep(0.0, 0.25, in.world_pos.y));
     color *= ground_ao;
@@ -144,7 +146,7 @@ fn vs_wire(in: VertexInput) -> VertexOutput {
     out.color = in.color;
     var clip = camera.view_proj * vec4<f32>(in.position, 1.0);
     // Pull slightly toward camera in NDC depth to avoid z-fighting with shaded triangles
-    clip.z -= 0.00035 * clip.w;
+    clip.z -= 0.00018 * clip.w;
     out.clip_position = clip;
     return out;
 }

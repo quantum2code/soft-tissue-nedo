@@ -39,7 +39,7 @@ impl VisMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Skin => "Skin",
-            Self::MeshShaded => "Mesh Shading (Flat Clay)",
+            Self::MeshShaded => "Mesh Shading (Dark Gloss)",
             Self::Wireframe => "Wireframe Only",
             Self::Displacement => "Displacement (cm)",
             Self::FasciaSlide => "Fascia Slide (cm)",
@@ -104,6 +104,7 @@ pub struct Renderer {
 
     opaque_pipeline: wgpu::RenderPipeline,
     flat_pipeline: wgpu::RenderPipeline,
+    depth_prepass_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     wireframe_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
@@ -343,6 +344,51 @@ impl Renderer {
             cache: None,
         });
 
+        let depth_prepass_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("depth_prepass_pipeline"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[MeshVertex::desc()],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_wire"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: surface_format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::empty(),
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    unclipped_depth: false,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: sample_count,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                multiview: None,
+                cache: None,
+            });
+
         let wireframe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("wireframe_line_pipeline"),
             layout: Some(&pipeline_layout),
@@ -357,7 +403,7 @@ impl Renderer {
                 entry_point: Some("fs_wire"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: surface_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -373,8 +419,8 @@ impl Renderer {
             },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::LessEqual,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -635,6 +681,7 @@ impl Renderer {
             depth_view,
             opaque_pipeline,
             flat_pipeline,
+            depth_prepass_pipeline,
             transparent_pipeline,
             wireframe_pipeline,
             grid_pipeline,
@@ -748,11 +795,11 @@ impl Renderer {
                     ]
                 }
                 VisMode::MeshShaded => {
-                    // Clean studio sculpt clay (cool tint on pinned, warm neutral on dynamic)
+                    // Dark glossy obsidian-charcoal studio sculpt (cooler graphite on pinned)
                     if model.is_pinned[v] {
-                        [0.64, 0.67, 0.72]
+                        [0.13, 0.15, 0.19]
                     } else {
-                        [0.78, 0.77, 0.75]
+                        [0.19, 0.21, 0.24]
                     }
                 }
                 VisMode::Wireframe => [0.76, 0.84, 0.92],
@@ -882,7 +929,7 @@ impl Renderer {
             params: if xray {
                 [xray_alpha.clamp(0.08, 0.95), 0.22, 32.0, 0.45]
             } else if vis_mode == VisMode::MeshShaded {
-                [1.0, 0.28, 42.0, 0.22]
+                [1.0, 0.68, 72.0, 0.42]
             } else {
                 [1.0, 0.20, 34.0, 0.18]
             },
@@ -894,9 +941,11 @@ impl Renderer {
             view_proj: vp,
             eye_pos,
             params: if vis_mode == VisMode::Wireframe {
-                [0.72, 0.88, 0.98, 0.92]
+                [0.74, 0.88, 0.98, 1.0]
+            } else if vis_mode == VisMode::MeshShaded {
+                [0.52, 0.62, 0.74, 1.0]
             } else {
-                [0.08, 0.10, 0.14, 0.48]
+                [0.10, 0.12, 0.16, 1.0]
             },
         };
         self.queue.write_buffer(
@@ -971,11 +1020,26 @@ impl Renderer {
 
             if vis_mode == VisMode::Wireframe {
                 if xray && self.inner_wire_index_count > 0 {
+                    // Depth pre-pass on inner core so inner wireframe has zero back-face overdraw
+                    if self.inner_index_count > 0 {
+                        rpass.set_pipeline(&self.depth_prepass_pipeline);
+                        rpass.set_bind_group(0, &self.inner_bind_group, &[]);
+                        rpass.set_vertex_buffer(0, self.inner_vb.slice(..));
+                        rpass.set_index_buffer(self.inner_ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..self.inner_index_count, 0, 0..1);
+                    }
                     rpass.set_pipeline(&self.wireframe_pipeline);
                     rpass.set_bind_group(0, &self.wire_inner_bind_group, &[]);
                     rpass.set_vertex_buffer(0, self.inner_vb.slice(..));
                     rpass.set_index_buffer(self.inner_wire_ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..self.inner_wire_index_count, 0, 0..1);
+                } else if self.outer_index_count > 0 {
+                    // Depth pre-pass on outer mesh for clean hidden-line wireframe (zero overdraw)
+                    rpass.set_pipeline(&self.depth_prepass_pipeline);
+                    rpass.set_bind_group(0, &self.outer_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.outer_vb.slice(..));
+                    rpass.set_index_buffer(self.outer_ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..self.outer_index_count, 0, 0..1);
                 }
                 if self.outer_wire_index_count > 0 {
                     rpass.set_pipeline(&self.wireframe_pipeline);
@@ -1002,6 +1066,13 @@ impl Renderer {
                     rpass.draw_indexed(0..self.outer_index_count, 0, 0..1);
                 }
                 if wireframe_overlay && self.outer_wire_index_count > 0 {
+                    if self.outer_index_count > 0 {
+                        rpass.set_pipeline(&self.depth_prepass_pipeline);
+                        rpass.set_bind_group(0, &self.outer_bind_group, &[]);
+                        rpass.set_vertex_buffer(0, self.outer_vb.slice(..));
+                        rpass.set_index_buffer(self.outer_ib.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.draw_indexed(0..self.outer_index_count, 0, 0..1);
+                    }
                     rpass.set_pipeline(&self.wireframe_pipeline);
                     rpass.set_bind_group(0, &self.wire_outer_bind_group, &[]);
                     rpass.set_vertex_buffer(0, self.outer_vb.slice(..));
