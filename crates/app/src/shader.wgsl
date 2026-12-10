@@ -85,6 +85,77 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
 }
 
 // ---------------------------------------------------------------------------
+// Flat-faceted CAD / clay mesh shading (per-triangle screen-space derivative normal)
+// ---------------------------------------------------------------------------
+
+@fragment
+fn fs_flat(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    var n = normalize(cross(dpdx(in.world_pos), dpdy(in.world_pos)));
+    if (!front_facing) {
+        n = -n;
+    }
+
+    let v = normalize(camera.eye_pos.xyz - in.world_pos);
+    let base_color = in.color.rgb;
+    let alpha = clamp(in.color.a * camera.params.x, 0.0, 1.0);
+    let spec_strength = camera.params.y;
+    let shininess = camera.params.z;
+    let rim_strength = camera.params.w;
+
+    let sky_color = vec3<f32>(0.36, 0.40, 0.48);
+    let ground_color = vec3<f32>(0.16, 0.17, 0.20);
+    let hemi = mix(ground_color, sky_color, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+    var color = base_color * hemi * 0.62;
+
+    let key_dir = normalize(vec3<f32>(0.55, 0.78, 0.62));
+    let key_col = vec3<f32>(1.05, 1.02, 0.98);
+    let key_ndotl = max(dot(n, key_dir), 0.0);
+    let key_half = normalize(key_dir + v);
+    let key_spec = pow(max(dot(n, key_half), 0.0), shininess) * spec_strength * step(0.0, key_ndotl);
+    color += base_color * key_col * key_ndotl * 0.92 + key_col * key_spec;
+
+    let fill_dir = normalize(vec3<f32>(-0.78, 0.32, 0.42));
+    let fill_col = vec3<f32>(0.48, 0.60, 0.78);
+    let fill_ndotl = max(dot(n, fill_dir), 0.0);
+    color += base_color * fill_col * fill_ndotl * 0.40;
+
+    let rim_dir = normalize(vec3<f32>(-0.22, 0.60, -0.88));
+    let rim_col = vec3<f32>(0.85, 0.92, 1.00);
+    let rim_ndotl = max(dot(n, rim_dir), 0.0);
+    let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0);
+    color += base_color * rim_col * rim_ndotl * 0.28 + rim_col * fresnel * rim_strength;
+
+    let ground_ao = mix(0.76, 1.0, smoothstep(0.0, 0.25, in.world_pos.y));
+    color *= ground_ao;
+    color = color / (color + vec3<f32>(0.22)) * 1.18;
+
+    return vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+}
+
+// ---------------------------------------------------------------------------
+// Wireframe LineList pass (slight clip-space Z bias to prevent z-fighting)
+// ---------------------------------------------------------------------------
+
+@vertex
+fn vs_wire(in: VertexInput) -> VertexOutput {
+    var out: VertexOutput;
+    out.world_pos = in.position;
+    out.world_normal = in.normal;
+    out.color = in.color;
+    var clip = camera.view_proj * vec4<f32>(in.position, 1.0);
+    // Pull slightly toward camera in NDC depth to avoid z-fighting with shaded triangles
+    clip.z -= 0.00035 * clip.w;
+    out.clip_position = clip;
+    return out;
+}
+
+@fragment
+fn fs_wire(_in: VertexOutput) -> @location(0) vec4<f32> {
+    // camera.params holds RGBA wireframe color directly
+    return camera.params;
+}
+
+// ---------------------------------------------------------------------------
 // Procedural anti-aliased ground grid at y = 0
 // ---------------------------------------------------------------------------
 

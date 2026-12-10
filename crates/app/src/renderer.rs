@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -14,6 +15,8 @@ use crate::camera::OrbitCamera;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisMode {
     Skin,
+    MeshShaded,
+    Wireframe,
     Displacement,
     Strain,
     Thickness,
@@ -21,8 +24,10 @@ pub enum VisMode {
 }
 
 impl VisMode {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Skin,
+        Self::MeshShaded,
+        Self::Wireframe,
         Self::Displacement,
         Self::Strain,
         Self::Thickness,
@@ -32,6 +37,8 @@ impl VisMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Skin => "Skin",
+            Self::MeshShaded => "Mesh Shading (Flat Clay)",
+            Self::Wireframe => "Wireframe Only",
             Self::Displacement => "Displacement (cm)",
             Self::Strain => "Strain (Von Mises)",
             Self::Thickness => "Tissue Thickness",
@@ -93,23 +100,33 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
 
     opaque_pipeline: wgpu::RenderPipeline,
+    flat_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
+    wireframe_pipeline: wgpu::RenderPipeline,
     grid_pipeline: wgpu::RenderPipeline,
 
     outer_uniform_buf: wgpu::Buffer,
     outer_bind_group: wgpu::BindGroup,
     inner_uniform_buf: wgpu::Buffer,
     inner_bind_group: wgpu::BindGroup,
+    wire_outer_uniform_buf: wgpu::Buffer,
+    wire_outer_bind_group: wgpu::BindGroup,
+    wire_inner_uniform_buf: wgpu::Buffer,
+    wire_inner_bind_group: wgpu::BindGroup,
     grid_uniform_buf: wgpu::Buffer,
     grid_bind_group: wgpu::BindGroup,
 
     outer_vb: wgpu::Buffer,
     outer_ib: wgpu::Buffer,
     outer_index_count: u32,
+    outer_wire_ib: wgpu::Buffer,
+    outer_wire_index_count: u32,
 
     inner_vb: wgpu::Buffer,
     inner_ib: wgpu::Buffer,
     inner_index_count: u32,
+    inner_wire_ib: wgpu::Buffer,
+    inner_wire_index_count: u32,
 
     grid_vb: wgpu::Buffer,
     grid_ib: wgpu::Buffer,
@@ -279,6 +296,94 @@ impl Renderer {
             cache: None,
         });
 
+        let flat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("flat_mesh_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[MeshVertex::desc()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_flat"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+
+        let wireframe_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wireframe_line_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_wire"),
+                buffers: &[MeshVertex::desc()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wire"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: surface_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::LineList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: sample_count,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
+            multiview: None,
+            cache: None,
+        });
+
         let transparent_pipeline =
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("transparent_mesh_pipeline"),
@@ -393,6 +498,8 @@ impl Renderer {
 
         let (outer_uniform_buf, outer_bind_group) = make_uniform("outer_uniform");
         let (inner_uniform_buf, inner_bind_group) = make_uniform("inner_uniform");
+        let (wire_outer_uniform_buf, wire_outer_bind_group) = make_uniform("wire_outer_uniform");
+        let (wire_inner_uniform_buf, wire_inner_bind_group) = make_uniform("wire_inner_uniform");
         let (grid_uniform_buf, grid_bind_group) = make_uniform("grid_uniform");
 
         let n_surf = model.num_surface_verts.max(1);
@@ -435,6 +542,28 @@ impl Renderer {
             .iter()
             .flat_map(|tri| *tri)
             .collect();
+
+        let outer_wire_indices = build_unique_edge_indices(&outer_indices);
+        let inner_wire_indices = build_unique_edge_indices(&inner_indices);
+
+        let outer_wire_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("outer_wire_ib"),
+            contents: bytemuck::cast_slice(if outer_wire_indices.is_empty() {
+                &[0u32, 0][..]
+            } else {
+                &outer_wire_indices
+            }),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        let inner_wire_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("inner_wire_ib"),
+            contents: bytemuck::cast_slice(if inner_wire_indices.is_empty() {
+                &[0u32, 0][..]
+            } else {
+                &inner_wire_indices
+            }),
+            usage: wgpu::BufferUsages::INDEX,
+        });
 
         let outer_ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("outer_skin_ib"),
@@ -502,20 +631,30 @@ impl Renderer {
             msaa_view,
             depth_view,
             opaque_pipeline,
+            flat_pipeline,
             transparent_pipeline,
+            wireframe_pipeline,
             grid_pipeline,
             outer_uniform_buf,
             outer_bind_group,
             inner_uniform_buf,
             inner_bind_group,
+            wire_outer_uniform_buf,
+            wire_outer_bind_group,
+            wire_inner_uniform_buf,
+            wire_inner_bind_group,
             grid_uniform_buf,
             grid_bind_group,
             outer_vb,
             outer_ib,
             outer_index_count: outer_indices.len() as u32,
+            outer_wire_ib,
+            outer_wire_index_count: outer_wire_indices.len() as u32,
             inner_vb,
             inner_ib,
             inner_index_count: inner_indices.len() as u32,
+            inner_wire_ib,
+            inner_wire_index_count: inner_wire_indices.len() as u32,
             grid_vb,
             grid_ib,
             outer_verts_cpu: init_verts.clone(),
@@ -586,6 +725,15 @@ impl Renderer {
                         0.55 - 0.03 * thick_t,
                     ]
                 }
+                VisMode::MeshShaded => {
+                    // Clean studio sculpt clay (cool tint on pinned, warm neutral on dynamic)
+                    if model.is_pinned[v] {
+                        [0.64, 0.67, 0.72]
+                    } else {
+                        [0.78, 0.77, 0.75]
+                    }
+                }
+                VisMode::Wireframe => [0.76, 0.84, 0.92],
                 VisMode::Displacement => {
                     // Displacement in cm, mapped [0, 3.5 cm] -> blue..cyan..yellow..red
                     let disp_cm = displacements.get(v).copied().unwrap_or(0.0) * 100.0;
@@ -652,6 +800,8 @@ impl Renderer {
     pub fn render(
         &mut self,
         camera: &OrbitCamera,
+        vis_mode: VisMode,
+        wireframe_overlay: bool,
         xray: bool,
         xray_alpha: f32,
         paint_jobs: &[egui::ClippedPrimitive],
@@ -704,12 +854,40 @@ impl Renderer {
             eye_pos,
             params: if xray {
                 [xray_alpha.clamp(0.08, 0.95), 0.22, 32.0, 0.45]
+            } else if vis_mode == VisMode::MeshShaded {
+                [1.0, 0.28, 42.0, 0.22]
             } else {
                 [1.0, 0.20, 34.0, 0.18]
             },
         };
         self.queue
             .write_buffer(&self.outer_uniform_buf, 0, bytemuck::bytes_of(&outer_u));
+
+        let wire_outer_u = CameraUniform {
+            view_proj: vp,
+            eye_pos,
+            params: if vis_mode == VisMode::Wireframe {
+                [0.72, 0.88, 0.98, 0.92]
+            } else {
+                [0.08, 0.10, 0.14, 0.48]
+            },
+        };
+        self.queue.write_buffer(
+            &self.wire_outer_uniform_buf,
+            0,
+            bytemuck::bytes_of(&wire_outer_u),
+        );
+
+        let wire_inner_u = CameraUniform {
+            view_proj: vp,
+            eye_pos,
+            params: [0.35, 0.62, 0.95, 0.55],
+        };
+        self.queue.write_buffer(
+            &self.wire_inner_uniform_buf,
+            0,
+            bytemuck::bytes_of(&wire_inner_u),
+        );
 
         let mut encoder = self
             .device
@@ -758,10 +936,31 @@ impl Renderer {
             rpass.set_index_buffer(self.grid_ib.slice(..), wgpu::IndexFormat::Uint32);
             rpass.draw_indexed(0..6, 0, 0..1);
 
-            if xray {
+            let shaded_pipeline = if vis_mode == VisMode::MeshShaded {
+                &self.flat_pipeline
+            } else {
+                &self.opaque_pipeline
+            };
+
+            if vis_mode == VisMode::Wireframe {
+                if xray && self.inner_wire_index_count > 0 {
+                    rpass.set_pipeline(&self.wireframe_pipeline);
+                    rpass.set_bind_group(0, &self.wire_inner_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.inner_vb.slice(..));
+                    rpass.set_index_buffer(self.inner_wire_ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..self.inner_wire_index_count, 0, 0..1);
+                }
+                if self.outer_wire_index_count > 0 {
+                    rpass.set_pipeline(&self.wireframe_pipeline);
+                    rpass.set_bind_group(0, &self.wire_outer_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.outer_vb.slice(..));
+                    rpass.set_index_buffer(self.outer_wire_ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..self.outer_wire_index_count, 0, 0..1);
+                }
+            } else if xray {
                 // Draw opaque inner kinematic core first
                 if self.inner_index_count > 0 {
-                    rpass.set_pipeline(&self.opaque_pipeline);
+                    rpass.set_pipeline(shaded_pipeline);
                     rpass.set_bind_group(0, &self.inner_bind_group, &[]);
                     rpass.set_vertex_buffer(0, self.inner_vb.slice(..));
                     rpass.set_index_buffer(self.inner_ib.slice(..), wgpu::IndexFormat::Uint32);
@@ -775,14 +974,28 @@ impl Renderer {
                     rpass.set_index_buffer(self.outer_ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..self.outer_index_count, 0, 0..1);
                 }
+                if wireframe_overlay && self.outer_wire_index_count > 0 {
+                    rpass.set_pipeline(&self.wireframe_pipeline);
+                    rpass.set_bind_group(0, &self.wire_outer_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.outer_vb.slice(..));
+                    rpass.set_index_buffer(self.outer_wire_ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..self.outer_wire_index_count, 0, 0..1);
+                }
             } else {
-                // Opaque outer skin
+                // Opaque outer skin (smooth or flat mesh shading)
                 if self.outer_index_count > 0 {
-                    rpass.set_pipeline(&self.opaque_pipeline);
+                    rpass.set_pipeline(shaded_pipeline);
                     rpass.set_bind_group(0, &self.outer_bind_group, &[]);
                     rpass.set_vertex_buffer(0, self.outer_vb.slice(..));
                     rpass.set_index_buffer(self.outer_ib.slice(..), wgpu::IndexFormat::Uint32);
                     rpass.draw_indexed(0..self.outer_index_count, 0, 0..1);
+                }
+                if wireframe_overlay && self.outer_wire_index_count > 0 {
+                    rpass.set_pipeline(&self.wireframe_pipeline);
+                    rpass.set_bind_group(0, &self.wire_outer_bind_group, &[]);
+                    rpass.set_vertex_buffer(0, self.outer_vb.slice(..));
+                    rpass.set_index_buffer(self.outer_wire_ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rpass.draw_indexed(0..self.outer_wire_index_count, 0, 0..1);
                 }
             }
         }
@@ -938,4 +1151,19 @@ pub fn region_color(region: AnatomicalRegion) -> [f32; 3] {
         AnatomicalRegion::HandFoot => [0.64, 0.68, 0.74], // cool gray
         AnatomicalRegion::Other => [0.50, 0.52, 0.56],    // slate
     }
+}
+
+fn build_unique_edge_indices(tri_indices: &[u32]) -> Vec<u32> {
+    let mut seen = HashSet::with_capacity(tri_indices.len());
+    let mut edges = Vec::with_capacity(tri_indices.len());
+    for tri in tri_indices.chunks_exact(3) {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            if seen.insert(key) {
+                edges.push(a);
+                edges.push(b);
+            }
+        }
+    }
+    edges
 }

@@ -108,6 +108,7 @@ struct App {
     sim_config: SimConfig,
     motion_mode: MotionMode,
     vis_mode: VisMode,
+    wireframe_overlay: bool,
     xray: bool,
     xray_alpha: f32,
 
@@ -171,6 +172,7 @@ impl App {
             sim_config,
             motion_mode,
             vis_mode: VisMode::Skin,
+            wireframe_overlay: false,
             xray: false,
             xray_alpha: 0.36,
             playing: true,
@@ -440,6 +442,7 @@ impl App {
                     draw_vis_legend(ui, self.vis_mode);
 
                     ui.add_space(4.0);
+                    ui.checkbox(&mut self.wireframe_overlay, "Wireframe Overlay (W)");
                     ui.checkbox(&mut self.xray, "X-Ray / Cutaway (Show Inner Core)");
                     if self.xray {
                         ui.add(
@@ -573,7 +576,7 @@ impl App {
                         egui::RichText::new(
                             "Left-drag: Poke tissue | Right or Alt+Left: Orbit\n\
                              Middle-drag: Pan | Scroll: Zoom\n\
-                             Space: Play/Pause | R: Reset | X: X-Ray | C: Cam",
+                             Space: Play/Pause | R: Reset | W: Wire | M: Mesh | X: X-Ray | C: Cam",
                         )
                         .small()
                         .weak(),
@@ -585,7 +588,7 @@ impl App {
 
 fn draw_vis_legend(ui: &mut egui::Ui, vis_mode: VisMode) {
     match vis_mode {
-        VisMode::Skin => {}
+        VisMode::Skin | VisMode::MeshShaded | VisMode::Wireframe => {}
         VisMode::Displacement | VisMode::Strain | VisMode::Thickness => {
             let (left_lbl, right_lbl, is_thick) = match vis_mode {
                 VisMode::Displacement => ("0 cm", "3.5+ cm", false),
@@ -781,6 +784,14 @@ impl ApplicationHandler for App {
                         match code {
                             KeyCode::Space => self.playing = !self.playing,
                             KeyCode::KeyR => self.reset_sim(),
+                            KeyCode::KeyW => self.wireframe_overlay = !self.wireframe_overlay,
+                            KeyCode::KeyM => {
+                                self.vis_mode = if self.vis_mode == VisMode::MeshShaded {
+                                    VisMode::Skin
+                                } else {
+                                    VisMode::MeshShaded
+                                };
+                            }
                             KeyCode::KeyX => self.xray = !self.xray,
                             KeyCode::KeyC => self.camera.reset(),
                             KeyCode::Escape => event_loop.exit(),
@@ -889,6 +900,8 @@ impl ApplicationHandler for App {
 
                 if let Err(e) = gpu.renderer.render(
                     &self.camera,
+                    self.vis_mode,
+                    self.wireframe_overlay,
                     self.xray,
                     self.xray_alpha,
                     &paint_jobs,
