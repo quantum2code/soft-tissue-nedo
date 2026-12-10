@@ -89,19 +89,9 @@ impl SimCache {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotionMode {
-    JoyfulJump,
+    Clip(usize),
     VerticalBounce,
     Static,
-}
-
-impl MotionMode {
-    fn label(self) -> &'static str {
-        match self {
-            Self::JoyfulJump => "Joyful Jump (FBX)",
-            Self::VerticalBounce => "Vertical Bounce",
-            Self::Static => "Static (Poke Test)",
-        }
-    }
 }
 
 struct CliArgs {
@@ -230,7 +220,7 @@ impl App {
         sim_config.solver = SolverKind::Vbd;
 
         let motion_mode = if has_animation {
-            MotionMode::JoyfulJump
+            MotionMode::Clip(0)
         } else {
             MotionMode::VerticalBounce
         };
@@ -277,11 +267,25 @@ impl App {
     fn sample_skin_matrices(&self) -> Vec<Mat4> {
         let model = self.sim.model();
         match self.motion_mode {
-            MotionMode::JoyfulJump => model.sample_skin_matrices(0, self.sim_time),
+            MotionMode::Clip(idx) => model.sample_skin_matrices(idx, self.sim_time),
             MotionMode::VerticalBounce => {
                 synthetic_bounce_matrices(model.bones.len(), self.sim_time)
             }
             MotionMode::Static => vec![Mat4::IDENTITY; model.bones.len().max(1)],
+        }
+    }
+
+    fn active_clip_duration(&self) -> f32 {
+        match self.motion_mode {
+            MotionMode::Clip(idx) => self
+                .sim
+                .model()
+                .animations
+                .get(idx)
+                .map(|c| (c.frames.len().max(1) as f32) / c.fps.max(1.0))
+                .unwrap_or(self.clip_duration),
+            MotionMode::VerticalBounce => 2.5,
+            MotionMode::Static => 1.5,
         }
     }
 
@@ -297,11 +301,7 @@ impl App {
         self.reset_sim();
         let dt = FIXED_SIM_DT;
         let bake_fps = 1.0 / dt;
-        let total_dur = match self.motion_mode {
-            MotionMode::JoyfulJump => self.clip_duration.max(0.5),
-            MotionMode::VerticalBounce => 2.5,
-            MotionMode::Static => 1.5,
-        };
+        let total_dur = self.active_clip_duration().max(0.5);
         let n_frames = ((total_dur * bake_fps).round() as usize).clamp(30, MAX_CACHE_FRAMES);
         let mut cfg = self.sim_config.clone();
         cfg.dt = dt;
@@ -479,17 +479,47 @@ impl App {
 
                     // --- Motion Mode ---
                     ui.label(egui::RichText::new("Motion").strong());
-                    for mode in [
-                        MotionMode::JoyfulJump,
-                        MotionMode::VerticalBounce,
-                        MotionMode::Static,
-                    ] {
-                        if ui
-                            .radio_value(&mut self.motion_mode, mode, mode.label())
-                            .changed()
-                        {
-                            self.reset_sim();
-                        }
+                    let clip_names: Vec<String> = self
+                        .sim
+                        .model()
+                        .animations
+                        .iter()
+                        .map(|c| format!("{} (FBX)", c.name))
+                        .collect();
+                    let current_motion_label = match self.motion_mode {
+                        MotionMode::Clip(idx) => clip_names
+                            .get(idx)
+                            .cloned()
+                            .unwrap_or_else(|| format!("Clip {idx}")),
+                        MotionMode::VerticalBounce => "Vertical Bounce".to_string(),
+                        MotionMode::Static => "Static (Poke Test)".to_string(),
+                    };
+                    let prev_mode = self.motion_mode;
+                    egui::ComboBox::from_id_salt("motion_mode_combo")
+                        .selected_text(current_motion_label)
+                        .width(ui.available_width() - 8.0)
+                        .show_ui(ui, |ui| {
+                            for (idx, name) in clip_names.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut self.motion_mode,
+                                    MotionMode::Clip(idx),
+                                    name,
+                                );
+                            }
+                            ui.separator();
+                            ui.selectable_value(
+                                &mut self.motion_mode,
+                                MotionMode::VerticalBounce,
+                                "Vertical Bounce",
+                            );
+                            ui.selectable_value(
+                                &mut self.motion_mode,
+                                MotionMode::Static,
+                                "Static (Poke Test)",
+                            );
+                        });
+                    if self.motion_mode != prev_mode {
+                        self.reset_sim();
                     }
 
                     ui.add_space(4.0);

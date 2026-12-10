@@ -20,6 +20,10 @@ fn main() -> Result<()> {
         .get(2)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("assets_baked.softbody"));
+    let extra_fbx_dir = args
+        .get(3)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("data"));
 
     let base_obj = assets_dir.join("base-g8.obj");
     let fat_obj = assets_dir.join("fat-body-gen8.obj");
@@ -32,11 +36,38 @@ fn main() -> Result<()> {
     let shell = tet::build_tet_shell(&subd0);
 
     // 3. Binary FBX 7700 rig, skin weight transfer, and 30fps animation baking
-    let fbx_data = fbx::load_fbx_rig_and_anim(
+    let mut fbx_data = fbx::load_fbx_rig_and_anim(
         &anim_fbx,
         &subd0.inner_positions,
         subd0.y_offset_meters,
     )?;
+    if let Some(first) = fbx_data.animations.first_mut() {
+        first.name = "Joyful Jump".to_string();
+    }
+
+    // 4. Scan extra FBX animations (e.g. ./data/*.fbx) and retarget onto Genesis 8 rig
+    if extra_fbx_dir.is_dir() {
+        let mut extra_paths: Vec<PathBuf> = std::fs::read_dir(&extra_fbx_dir)?
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("fbx"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        extra_paths.sort();
+        for extra_path in extra_paths {
+            match fbx::load_extra_fbx_animation(
+                &extra_path,
+                &fbx_data.bones,
+                subd0.y_offset_meters,
+            ) {
+                Ok(clip) => fbx_data.animations.push(clip),
+                Err(e) => log::warn!("Skipping {:?}: {e}", extra_path),
+            }
+        }
+    }
 
     let unpinned_outer = shell.is_pinned[subd0.num_surface_verts..]
         .iter()
@@ -92,10 +123,16 @@ fn main() -> Result<()> {
         shell.min_tet_volume, shell.max_tet_volume
     );
     println!("FBX bones (LimbNode):         {}", baked.bones.len());
-    println!(
-        "Animation:                    {} frames @ {:.1} fps ({:.3} s)",
-        num_frames, fps, fbx_data.duration_sec
-    );
+    println!("Animations ({}):", baked.animations.len());
+    for (idx, clip) in baked.animations.iter().enumerate() {
+        println!(
+            "  [{idx}] {:24} {} frames @ {:.1} fps ({:.2} s)",
+            clip.name,
+            clip.frames.len(),
+            clip.fps,
+            (clip.frames.len() as f32) / clip.fps.max(1.0)
+        );
+    }
     println!(
         "Skin-weight match error:      avg = {:.3} mm, max = {:.3} mm",
         fbx_data.avg_weight_match_mm, fbx_data.max_weight_match_mm

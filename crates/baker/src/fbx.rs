@@ -1075,3 +1075,344 @@ pub fn load_fbx_rig_and_anim<P: AsRef<Path>>(
         duration_sec,
     })
 }
+
+/// Load an additional Mixamo-compatible binary FBX animation and retarget it onto the
+/// base Genesis 8 skeleton (`base_bones`) using T-pose-invariant local rotation deltas
+/// and leg-height-scaled root translation, so bone lengths remain exact even if the extra
+/// FBX was exported on a different Mixamo body (e.g., Y-Bot / X-Bot).
+pub fn load_extra_fbx_animation<P: AsRef<Path>>(
+    fbx_path: P,
+    base_bones: &[Bone],
+    y_offset_meters: f32,
+) -> Result<AnimationClip> {
+    let path = fbx_path.as_ref();
+    let clip_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Extra Clip")
+        .to_string();
+
+    let mut file = File::open(path).with_context(|| format!("Failed to open FBX {:?}", path))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+
+    let (_version, roots) = parse_fbx_binary(&bytes)?;
+    let objects = roots
+        .iter()
+        .find(|n| n.name == "Objects")
+        .context("Missing Objects node in extra FBX")?;
+    let connections = roots
+        .iter()
+        .find(|n| n.name == "Connections")
+        .context("Missing Connections node in extra FBX")?;
+
+    let mut models: HashMap<i64, FbxModel> = HashMap::new();
+    let mut curve_nodes: HashMap<i64, FbxCurveNode> = HashMap::new();
+    let mut anim_curves: HashMap<i64, FbxAnimCurve> = HashMap::new();
+
+    for obj in &objects.children {
+        match obj.name.as_str() {
+            "Model" => {
+                let id = obj.props.first().and_then(|p| p.as_i64()).unwrap_or(0);
+                let name = strip_fbx_name(obj.props.get(1).and_then(|p| p.as_str()).unwrap_or(""));
+                let subclass = obj
+                    .props
+                    .get(2)
+                    .and_then(|p| p.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let mut m = FbxModel {
+                    id,
+                    name,
+                    subclass,
+                    lcl_translation: DVec3::ZERO,
+                    lcl_rotation: DVec3::ZERO,
+                    lcl_scaling: DVec3::ONE,
+                    pre_rotation: DVec3::ZERO,
+                    post_rotation: DVec3::ZERO,
+                    rotation_order: 0,
+                };
+                if let Some(p70) = obj.child("Properties70") {
+                    for p in &p70.children {
+                        if p.name != "P" || p.props.len() < 5 {
+                            continue;
+                        }
+                        let pname = p.props[0].as_str().unwrap_or("");
+                        let v3 = || -> Option<DVec3> {
+                            Some(DVec3::new(
+                                p.props.get(4)?.as_f64()?,
+                                p.props.get(5)?.as_f64()?,
+                                p.props.get(6)?.as_f64()?,
+                            ))
+                        };
+                        match pname {
+                            "Lcl Translation" => {
+                                if let Some(v) = v3() {
+                                    m.lcl_translation = v;
+                                }
+                            }
+                            "Lcl Rotation" => {
+                                if let Some(v) = v3() {
+                                    m.lcl_rotation = v;
+                                }
+                            }
+                            "Lcl Scaling" => {
+                                if let Some(v) = v3() {
+                                    m.lcl_scaling = v;
+                                }
+                            }
+                            "PreRotation" => {
+                                if let Some(v) = v3() {
+                                    m.pre_rotation = v;
+                                }
+                            }
+                            "PostRotation" => {
+                                if let Some(v) = v3() {
+                                    m.post_rotation = v;
+                                }
+                            }
+                            "RotationOrder" => {
+                                if let Some(ord) = p.props.get(4).and_then(|x| x.as_i64()) {
+                                    m.rotation_order = ord as i32;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                models.insert(id, m);
+            }
+            "AnimationCurveNode" => {
+                let id = obj.props.first().and_then(|p| p.as_i64()).unwrap_or(0);
+                let mut cn = FbxCurveNode::default();
+                if let Some(p70) = obj.child("Properties70") {
+                    for p in &p70.children {
+                        if p.name != "P" || p.props.len() < 5 {
+                            continue;
+                        }
+                        let pname = p.props[0].as_str().unwrap_or("");
+                        let val = p.props[4].as_f64();
+                        match pname {
+                            "d|X" => cn.default_xyz[0] = val,
+                            "d|Y" => cn.default_xyz[1] = val,
+                            "d|Z" => cn.default_xyz[2] = val,
+                            _ => {}
+                        }
+                    }
+                }
+                curve_nodes.insert(id, cn);
+            }
+            "AnimationCurve" => {
+                let id = obj.props.first().and_then(|p| p.as_i64()).unwrap_or(0);
+                let times = obj
+                    .child("KeyTime")
+                    .and_then(|n| n.props.first())
+                    .and_then(|p| match p {
+                        FbxProp::I64Arr(v) => Some(v.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let values = obj
+                    .child("KeyValueFloat")
+                    .and_then(|n| n.props.first())
+                    .and_then(|p| match p {
+                        FbxProp::F32Arr(v) => Some(v.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                anim_curves.insert(id, FbxAnimCurve { times, values });
+            }
+            _ => {}
+        }
+    }
+
+    // Parse OP animation connections
+    let mut model_anim_nodes: HashMap<i64, [Option<i64>; 3]> = HashMap::new();
+    for c in &connections.children {
+        if c.name != "C" || c.props.len() < 3 {
+            continue;
+        }
+        let kind = c.props[0].as_str().unwrap_or("");
+        let child = c.props[1].as_i64().unwrap_or(0);
+        let parent = c.props[2].as_i64().unwrap_or(0);
+        if kind == "OP" && c.props.len() >= 4 {
+            let prop = c.props[3].as_str().unwrap_or("");
+            if curve_nodes.contains_key(&child) && models.contains_key(&parent) {
+                let entry = model_anim_nodes.entry(parent).or_insert([None, None, None]);
+                match prop {
+                    "Lcl Translation" => entry[0] = Some(child),
+                    "Lcl Rotation" => entry[1] = Some(child),
+                    "Lcl Scaling" => entry[2] = Some(child),
+                    _ => {}
+                }
+            } else if anim_curves.contains_key(&child) {
+                if let Some(cn) = curve_nodes.get_mut(&parent) {
+                    match prop {
+                        "d|X" => cn.curves[0] = Some(child),
+                        "d|Y" => cn.curves[1] = Some(child),
+                        "d|Z" => cn.curves[2] = Some(child),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    // Map source LimbNode models by bone name
+    let mut src_by_name: HashMap<&str, &FbxModel> = HashMap::new();
+    for m in models.values() {
+        if m.subclass == "LimbNode" {
+            src_by_name.insert(m.name.as_str(), m);
+        }
+    }
+
+    // Compute animation time bounds
+    let mut min_tick = i64::MAX;
+    let mut max_tick = i64::MIN;
+    for curve in anim_curves.values() {
+        if let (Some(&first), Some(&last)) = (curve.times.first(), curve.times.last()) {
+            min_tick = min_tick.min(first);
+            max_tick = max_tick.max(last);
+        }
+    }
+
+    let fps = 30.0f32;
+    let num_frames = if min_tick < max_tick {
+        let dur = ((max_tick - min_tick) as f64) / FBX_TICKS_PER_SEC;
+        ((dur * (fps as f64)).round() as usize).max(1) + 1
+    } else {
+        1
+    };
+
+    let sample_vec3 = |cn_id: Option<i64>, default: DVec3, t_ticks: i64| -> DVec3 {
+        let Some(id) = cn_id else {
+            return default;
+        };
+        let Some(cn) = curve_nodes.get(&id) else {
+            return default;
+        };
+        let mut out = [default.x, default.y, default.z];
+        for axis in 0..3 {
+            if let Some(cid) = cn.curves[axis] {
+                if let Some(curve) = anim_curves.get(&cid) {
+                    if !curve.times.is_empty() {
+                        out[axis] = curve.sample(t_ticks);
+                        continue;
+                    }
+                }
+            }
+            if let Some(def_v) = cn.default_xyz[axis] {
+                out[axis] = def_v;
+            }
+        }
+        DVec3::new(out[0], out[1], out[2])
+    };
+
+    // Coordinate transform from FBX cm to simulation meters
+    let m_fbx_to_sim = DMat4::from_translation(DVec3::new(0.0, -(y_offset_meters as f64), 0.0))
+        * DMat4::from_scale(DVec3::splat(0.01));
+
+    // Precompute target rest local TRS (in FBX cm) and inv_bind_sim (sim m -> bone cm) for each base bone
+    let mut tgt_rest_t = Vec::with_capacity(base_bones.len());
+    let mut tgt_rest_r = Vec::with_capacity(base_bones.len());
+    let mut tgt_inv_bind = Vec::with_capacity(base_bones.len());
+    for b in base_bones {
+        let m_f32 = Mat4::from_cols_array(&b.rest_local);
+        let m = DMat4::from_cols_array(&m_f32.to_cols_array().map(|v| v as f64));
+        let (_s, r, t) = m.to_scale_rotation_translation();
+        tgt_rest_t.push(t);
+        tgt_rest_r.push(r);
+        let ib_f32 = Mat4::from_cols_array(&b.inv_bind_world);
+        tgt_inv_bind.push(DMat4::from_cols_array(&ib_f32.to_cols_array().map(|v| v as f64)));
+    }
+
+    // Leg-height ratio for root (`mixamorig:Hips`) translation retargeting
+    let hip_scale = base_bones
+        .iter()
+        .enumerate()
+        .find(|(_, b)| b.parent.is_none())
+        .and_then(|(idx, b)| {
+            let src = src_by_name.get(b.name.as_str())?;
+            let src_y = src.lcl_translation.y.abs();
+            let tgt_y = tgt_rest_t[idx].y.abs();
+            if src_y > 10.0 && tgt_y > 10.0 {
+                Some(tgt_y / src_y)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(1.0);
+
+    let mut frames = Vec::with_capacity(num_frames);
+    let mut world_pose_fbx = vec![DMat4::IDENTITY; base_bones.len()];
+
+    for f in 0..num_frames {
+        let t_ticks = if min_tick < max_tick {
+            min_tick + (((f as f64) / (fps as f64)) * FBX_TICKS_PER_SEC).round() as i64
+        } else {
+            0
+        };
+
+        // Base bones are already topologically ordered (parent index < child index)
+        for (b_idx, bone) in base_bones.iter().enumerate() {
+            let local = if let Some(&src) = src_by_name.get(bone.name.as_str()) {
+                let anim = model_anim_nodes
+                    .get(&src.id)
+                    .copied()
+                    .unwrap_or([None, None, None]);
+                let t_src = sample_vec3(anim[0], src.lcl_translation, t_ticks);
+                let r_src = sample_vec3(anim[1], src.lcl_rotation, t_ticks);
+                let s_src = sample_vec3(anim[2], src.lcl_scaling, t_ticks);
+
+                // Extract source rest rotation and animated rotation (including Pre/PostRotation)
+                let (_, q_src_rest, _) = src.rest_local_matrix().to_scale_rotation_translation();
+                let (_, q_src_anim, _) = src
+                    .local_matrix(t_src, r_src, s_src)
+                    .to_scale_rotation_translation();
+
+                // T-pose-invariant rotation delta applied on top of target bone's rest rotation
+                let q_delta = q_src_rest.inverse() * q_src_anim;
+                let q_tgt = (tgt_rest_r[b_idx] * q_delta).normalize();
+
+                // Keep exact Genesis 8 bone lengths for non-root bones; scale root hip delta
+                let t_tgt = if bone.parent.is_none() {
+                    tgt_rest_t[b_idx] + (t_src - src.lcl_translation) * hip_scale
+                } else {
+                    tgt_rest_t[b_idx]
+                };
+
+                DMat4::from_rotation_translation(q_tgt, t_tgt)
+            } else {
+                DMat4::from_rotation_translation(tgt_rest_r[b_idx], tgt_rest_t[b_idx])
+            };
+
+            let parent_world = bone
+                .parent
+                .map(|p| world_pose_fbx[p])
+                .unwrap_or(DMat4::IDENTITY);
+            world_pose_fbx[b_idx] = parent_world * local;
+        }
+
+        let mut skin_matrices = Vec::with_capacity(base_bones.len());
+        for b_idx in 0..base_bones.len() {
+            // `tgt_inv_bind[b_idx]` is already `bind_world_fbx^-1 * m_sim_to_fbx`
+            let skin_mat = m_fbx_to_sim * world_pose_fbx[b_idx] * tgt_inv_bind[b_idx];
+            skin_matrices.push(dmat4_to_f32_cols(skin_mat));
+        }
+        frames.push(AnimationFrame { skin_matrices });
+    }
+
+    log::info!(
+        "Retargeted extra FBX `{}`: {} frames @ {:.1} fps (hip_scale={:.3})",
+        clip_name,
+        frames.len(),
+        fps,
+        hip_scale
+    );
+
+    Ok(AnimationClip {
+        name: clip_name,
+        fps,
+        frames,
+    })
+}
