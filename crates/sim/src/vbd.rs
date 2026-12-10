@@ -1,5 +1,6 @@
 use crate::fem::{
-    enforce_penetration_constraints, solve_spd_3x3, vertex_grad_hess, FemMesh, TetPrevState,
+    enforce_penetration_constraints, enforce_penetration_constraints_tracked, solve_spd_3x3,
+    vertex_grad_hess, FemMesh, TetPrevState,
 };
 use glam::Vec3;
 use rayon::prelude::*;
@@ -35,6 +36,18 @@ impl VbdSolver {
                         }
                     }
                 }
+            }
+        }
+
+        // Also include dermal skin membrane edges so color sweeps are conflict-free for both
+        // volumetric tetrahedra and outer skin membrane springs.
+        for edge in &mesh.membrane_edges {
+            if let (Some(u0), Some(u1)) = (
+                mesh.vert_to_unpinned[edge.v0],
+                mesh.vert_to_unpinned[edge.v1],
+            ) {
+                adj[u0].push(u1);
+                adj[u1].push(u0);
             }
         }
 
@@ -143,7 +156,7 @@ impl VbdSolver {
         );
     }
 
-    /// Run `iterations` full VBD iterations.
+    /// Run `iterations` full VBD iterations (plain Gauss-Seidel without Chebyshev).
     #[allow(clippy::too_many_arguments)]
     pub fn solve(
         &self,
@@ -159,19 +172,140 @@ impl VbdSolver {
         core_penetration_eps: f32,
         floor_y: f32,
     ) {
-        for _ in 0..iterations {
-            self.step_iteration(
-                mesh,
+        self.solve_accelerated(
+            mesh,
+            x,
+            x_tilde,
+            prev_tets,
+            inner_skinned_normals,
+            dt,
+            iterations,
+            stiffness_scale,
+            damping_scale,
+            core_penetration_eps,
+            floor_y,
+            0.0,
+        );
+    }
+
+    /// Run `iterations` VBD iterations with Chen et al. (SIGGRAPH 2024) collision-safe
+    /// Chebyshev semi-iterative acceleration (`chebyshev_rho` in `[0.0, 0.96]`; `0.0` disables).
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_accelerated(
+        &self,
+        mesh: &FemMesh,
+        x: &mut [Vec3],
+        x_tilde: &[Vec3],
+        prev_tets: Option<&[TetPrevState]>,
+        inner_skinned_normals: &[Vec3],
+        dt: f32,
+        iterations: usize,
+        stiffness_scale: f32,
+        damping_scale: f32,
+        core_penetration_eps: f32,
+        floor_y: f32,
+        chebyshev_rho: f32,
+    ) {
+        let rho = chebyshev_rho.clamp(0.0, 0.96);
+        let use_cheb = rho > 1e-4 && iterations > 1;
+
+        if !use_cheb {
+            for _ in 0..iterations {
+                self.step_iteration(
+                    mesh,
+                    x,
+                    x_tilde,
+                    prev_tets,
+                    inner_skinned_normals,
+                    dt,
+                    stiffness_scale,
+                    damping_scale,
+                    core_penetration_eps,
+                    floor_y,
+                );
+            }
+            return;
+        }
+
+        let max_step_sq = self.max_step * self.max_step;
+        let rho2 = rho * rho;
+        let mut omega = 1.0f32;
+        let mut x_prev_iter = x.to_vec();
+        let mut x_before_sweep = x.to_vec();
+        let mut collided = vec![false; x.len()];
+
+        for iter in 0..iterations {
+            x_before_sweep.copy_from_slice(x);
+
+            for group in &self.color_groups {
+                let updates: Vec<(usize, Vec3)> = group
+                    .par_iter()
+                    .map(|&v| {
+                        let (g, h) = vertex_grad_hess(
+                            mesh,
+                            v,
+                            x,
+                            x_tilde,
+                            prev_tets,
+                            dt,
+                            stiffness_scale,
+                            damping_scale,
+                        );
+                        let mut dx = solve_spd_3x3(h, -g);
+                        let len2 = dx.length_squared();
+                        if len2 > max_step_sq {
+                            dx *= self.max_step / len2.sqrt();
+                        }
+                        (v, x[v] + dx)
+                    })
+                    .collect();
+
+                for (v, new_pos) in updates {
+                    x[v] = new_pos;
+                }
+            }
+
+            // Chebyshev recurrence (Wang 2015 / Chen et al. SIGGRAPH 2024):
+            //   iter 0: omega = 1
+            //   iter 1: omega = 2 / (2 - rho^2)
+            //   iter k: omega = 4 / (4 - rho^2 * omega_{k-1})
+            // Skip Chebyshev on vertices that underwent collision clamping on the previous iteration.
+            omega = if iter == 0 {
+                1.0
+            } else if iter == 1 {
+                2.0 / (2.0 - rho2)
+            } else {
+                4.0 / (4.0 - rho2 * omega)
+            };
+
+            if iter >= 1 && omega > 1.0 {
+                let alpha = omega - 1.0;
+                for &v in &mesh.unpinned_verts {
+                    if !collided[v] {
+                        let delta = x[v] - x_prev_iter[v];
+                        let extra = delta * alpha;
+                        let extra_len2 = extra.length_squared();
+                        let clamped_extra = if extra_len2 > max_step_sq {
+                            extra * (self.max_step / extra_len2.sqrt())
+                        } else {
+                            extra
+                        };
+                        x[v] += clamped_extra;
+                    }
+                }
+            }
+
+            enforce_penetration_constraints_tracked(
                 x,
-                x_tilde,
-                prev_tets,
+                mesh.num_surface_verts,
+                &mesh.is_pinned,
                 inner_skinned_normals,
-                dt,
-                stiffness_scale,
-                damping_scale,
                 core_penetration_eps,
                 floor_y,
+                &mut collided,
             );
+
+            x_prev_iter.copy_from_slice(&x_before_sweep);
         }
     }
 }

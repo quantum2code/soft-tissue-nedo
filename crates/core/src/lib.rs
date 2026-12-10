@@ -64,53 +64,178 @@ impl AnatomicalRegion {
         }
     }
 
-    /// Default Young's modulus (Pa) and Poisson's ratio per anatomical region.
-    /// Soft fatty regions (abdomen, chest/pectoral, hips, thighs) have lower stiffness
-    /// so they exhibit realistic secondary jiggle; extremities/head are stiffer.
+    /// Default Young's modulus (Pa) and Poisson's ratio per anatomical region,
+    /// calibrated to Kim et al. (SIGGRAPH 2017) fitted on MPI-IS Dyna 4D scans.
     pub fn default_material(self) -> MaterialParams {
+        CapturePreset::Kim2017Dyna.material_for(self)
+    }
+}
+
+/// Dermal skin membrane + mass-proportional Rayleigh damping parameters
+/// representing the stiffer collagen-rich dermis floating over subcutaneous adipose tissue.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct DermalMembraneParams {
+    /// Effective dermal membrane Young's modulus (Pa), typically 18–80 kPa at low strain.
+    pub youngs_modulus: f32,
+    /// Effective dermal thickness (meters), typically 1.4–2.0 mm.
+    pub thickness: f32,
+    /// Mass-proportional Rayleigh damping alpha_M (1/s) controlling low-frequency oscillation decay.
+    pub mass_damping: f32,
+    /// Compression resistance ratio relative to tension (0.0–1.0; ~0.25 models skin wrinkling).
+    pub compression_ratio: f32,
+}
+
+/// Literature-calibrated human soft-tissue material presets grounded in real 4D captures
+/// (MPI-IS Dyna / Kim et al. SIGGRAPH 2017) and in-vivo biomechanics measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CapturePreset {
+    /// Kim et al. (SIGGRAPH 2017) "Data-Driven Physics for Human Soft Tissue Animation"
+    /// fitted to MPI-IS Dyna 4D body scans: E in [1.0, 7.0] kPa, nu = 0.38.
+    #[default]
+    Kim2017Dyna,
+    /// In-vivo human subcutaneous adipose (1.5–4.5 kPa, nu = 0.45, rho = 920 kg/m^3)
+    /// coupled with a stiffer dermal skin membrane (60 kPa, 1.8 mm; Alkhouli / Hendriks).
+    BiomechAdiposeDermis,
+    /// Pons-Moll et al. (2015) Dyna high-BMI soft-tissue regime: softer adipose (1.1–2.8 kPa),
+    /// lighter dermal tension, and lower damping for pronounced inertial jiggle.
+    DynaHighBmi,
+    /// Active/tensed athletic muscle & tissue (6.0–18.0 kPa, rho = 1050 kg/m^3, higher damping).
+    AthleticTensed,
+}
+
+impl CapturePreset {
+    pub const ALL: [Self; 4] = [
+        Self::Kim2017Dyna,
+        Self::BiomechAdiposeDermis,
+        Self::DynaHighBmi,
+        Self::AthleticTensed,
+    ];
+
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Abdomen => MaterialParams {
-                youngs_modulus: 12_000.0,
-                poissons_ratio: 0.45,
-                density: 950.0,
-                rayleigh_damping: 0.008,
+            Self::Kim2017Dyna => "Kim et al. 2017 (Dyna 4D)",
+            Self::BiomechAdiposeDermis => "In-Vivo Adipose + Dermis",
+            Self::DynaHighBmi => "Dyna High-BMI Soft",
+            Self::AthleticTensed => "Athletic / Tensed Muscle",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Kim2017Dyna => "E=1.8-7.0 kPa, nu=0.38, dermis=25 kPa (SIGGRAPH 2017 Dyna fit)",
+            Self::BiomechAdiposeDermis => "E=1.5-4.5 kPa, nu=0.45, dermis=60 kPa (in-vivo biomechanics)",
+            Self::DynaHighBmi => "E=1.1-2.8 kPa, nu=0.42, dermis=18 kPa (high-BMI inertia)",
+            Self::AthleticTensed => "E=6.0-18 kPa, nu=0.42, dermis=55 kPa (tensed muscle)",
+        }
+    }
+
+    pub fn dermal_membrane(self) -> DermalMembraneParams {
+        match self {
+            Self::Kim2017Dyna => DermalMembraneParams {
+                youngs_modulus: 25_000.0,
+                thickness: 0.0015,
+                mass_damping: 1.2,
+                compression_ratio: 0.25,
             },
-            Self::Chest => MaterialParams {
-                youngs_modulus: 14_000.0,
-                poissons_ratio: 0.45,
-                density: 950.0,
-                rayleigh_damping: 0.008,
+            Self::BiomechAdiposeDermis => DermalMembraneParams {
+                youngs_modulus: 60_000.0,
+                thickness: 0.0018,
+                mass_damping: 1.4,
+                compression_ratio: 0.20,
             },
-            Self::HipGlute => MaterialParams {
-                youngs_modulus: 16_000.0,
-                poissons_ratio: 0.45,
-                density: 980.0,
-                rayleigh_damping: 0.009,
+            Self::DynaHighBmi => DermalMembraneParams {
+                youngs_modulus: 18_000.0,
+                thickness: 0.0014,
+                mass_damping: 0.85,
+                compression_ratio: 0.25,
             },
-            Self::Thigh => MaterialParams {
-                youngs_modulus: 20_000.0,
-                poissons_ratio: 0.44,
-                density: 1000.0,
-                rayleigh_damping: 0.009,
+            Self::AthleticTensed => DermalMembraneParams {
+                youngs_modulus: 55_000.0,
+                thickness: 0.0018,
+                mass_damping: 2.2,
+                compression_ratio: 0.35,
             },
-            Self::UpperArm => MaterialParams {
-                youngs_modulus: 24_000.0,
-                poissons_ratio: 0.43,
-                density: 1000.0,
-                rayleigh_damping: 0.010,
-            },
-            Self::Forearm | Self::Shin => MaterialParams {
-                youngs_modulus: 45_000.0,
-                poissons_ratio: 0.42,
-                density: 1050.0,
-                rayleigh_damping: 0.012,
-            },
-            Self::HeadNeck | Self::HandFoot | Self::Other => MaterialParams {
-                youngs_modulus: 80_000.0,
-                poissons_ratio: 0.40,
-                density: 1050.0,
-                rayleigh_damping: 0.015,
-            },
+        }
+    }
+
+    pub fn material_for(self, region: AnatomicalRegion) -> MaterialParams {
+        match self {
+            Self::Kim2017Dyna => {
+                let e = match region {
+                    AnatomicalRegion::Abdomen => 1_800.0,
+                    AnatomicalRegion::Chest => 2_000.0,
+                    AnatomicalRegion::HipGlute => 2_400.0,
+                    AnatomicalRegion::Thigh => 3_200.0,
+                    AnatomicalRegion::UpperArm => 3_800.0,
+                    AnatomicalRegion::Forearm | AnatomicalRegion::Shin => 5_500.0,
+                    AnatomicalRegion::HeadNeck
+                    | AnatomicalRegion::HandFoot
+                    | AnatomicalRegion::Other => 7_000.0,
+                };
+                MaterialParams {
+                    youngs_modulus: e,
+                    poissons_ratio: 0.38,
+                    density: 930.0,
+                    rayleigh_damping: 0.004,
+                }
+            }
+            Self::BiomechAdiposeDermis => {
+                let e = match region {
+                    AnatomicalRegion::Abdomen => 1_500.0,
+                    AnatomicalRegion::Chest => 1_800.0,
+                    AnatomicalRegion::HipGlute => 2_200.0,
+                    AnatomicalRegion::Thigh => 2_800.0,
+                    AnatomicalRegion::UpperArm => 3_400.0,
+                    AnatomicalRegion::Forearm | AnatomicalRegion::Shin => 4_500.0,
+                    AnatomicalRegion::HeadNeck
+                    | AnatomicalRegion::HandFoot
+                    | AnatomicalRegion::Other => 8_000.0,
+                };
+                MaterialParams {
+                    youngs_modulus: e,
+                    poissons_ratio: 0.45,
+                    density: 920.0,
+                    rayleigh_damping: 0.005,
+                }
+            }
+            Self::DynaHighBmi => {
+                let e = match region {
+                    AnatomicalRegion::Abdomen => 1_100.0,
+                    AnatomicalRegion::Chest => 1_300.0,
+                    AnatomicalRegion::HipGlute => 1_600.0,
+                    AnatomicalRegion::Thigh => 2_000.0,
+                    AnatomicalRegion::UpperArm => 2_400.0,
+                    AnatomicalRegion::Forearm | AnatomicalRegion::Shin => 3_600.0,
+                    AnatomicalRegion::HeadNeck
+                    | AnatomicalRegion::HandFoot
+                    | AnatomicalRegion::Other => 5_500.0,
+                };
+                MaterialParams {
+                    youngs_modulus: e,
+                    poissons_ratio: 0.42,
+                    density: 910.0,
+                    rayleigh_damping: 0.003,
+                }
+            }
+            Self::AthleticTensed => {
+                let e = match region {
+                    AnatomicalRegion::Abdomen => 6_000.0,
+                    AnatomicalRegion::Chest => 7_500.0,
+                    AnatomicalRegion::HipGlute => 9_000.0,
+                    AnatomicalRegion::Thigh => 11_000.0,
+                    AnatomicalRegion::UpperArm => 12_500.0,
+                    AnatomicalRegion::Forearm | AnatomicalRegion::Shin => 15_000.0,
+                    AnatomicalRegion::HeadNeck
+                    | AnatomicalRegion::HandFoot
+                    | AnatomicalRegion::Other => 18_000.0,
+                };
+                MaterialParams {
+                    youngs_modulus: e,
+                    poissons_ratio: 0.42,
+                    density: 1050.0,
+                    rayleigh_damping: 0.006,
+                }
+            }
         }
     }
 }

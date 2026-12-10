@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec3};
-use soft_core::{synthetic_bounce_matrices, AnatomicalRegion, BakedSoftBody};
+use soft_core::{synthetic_bounce_matrices, AnatomicalRegion, BakedSoftBody, CapturePreset};
 use soft_sim::{SimConfig, SoftTissueSim, SolverKind, StepMetrics};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -156,12 +156,9 @@ impl App {
             }
         }
 
+        // Default to upgraded VBD solver (NeDO paused for now)
         let mut sim_config = SimConfig::default();
-        if sim.has_nedo_weights() {
-            sim_config.solver = SolverKind::Nedo;
-        } else {
-            sim_config.solver = SolverKind::Vbd;
-        }
+        sim_config.solver = SolverKind::Vbd;
 
         let motion_mode = if has_animation {
             MotionMode::JoyfulJump
@@ -332,28 +329,8 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.selectable_value(
                             &mut self.sim_config.solver,
-                            SolverKind::Nedo,
-                            "NeDO (GNN)",
-                        );
-                        if has_weights {
-                            ui.label(
-                                egui::RichText::new("[Trained]")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(90, 220, 120)),
-                            );
-                        } else {
-                            ui.label(
-                                egui::RichText::new("[No Weights]")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(230, 175, 75)),
-                            );
-                        }
-                    });
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(
-                            &mut self.sim_config.solver,
                             SolverKind::Vbd,
-                            "VBD (Analytic)",
+                            "VBD (Accelerated)",
                         );
                         ui.selectable_value(
                             &mut self.sim_config.solver,
@@ -361,6 +338,42 @@ impl App {
                             "Rigid (No Soft Tissue)",
                         );
                     });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.sim_config.solver,
+                            SolverKind::Nedo,
+                            "NeDO (Paused)",
+                        );
+                        if has_weights {
+                            ui.label(
+                                egui::RichText::new("[Weights Loaded]")
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                    });
+
+                    ui.separator();
+
+                    // --- Real-Capture Material Preset ---
+                    ui.label(egui::RichText::new("Capture Material Preset").strong());
+                    egui::ComboBox::from_id_salt("capture_preset_combo")
+                        .selected_text(self.sim_config.preset.label())
+                        .width(ui.available_width() - 8.0)
+                        .show_ui(ui, |ui| {
+                            for preset in CapturePreset::ALL {
+                                ui.selectable_value(
+                                    &mut self.sim_config.preset,
+                                    preset,
+                                    preset.label(),
+                                );
+                            }
+                        });
+                    ui.label(
+                        egui::RichText::new(self.sim_config.preset.summary())
+                            .small()
+                            .weak(),
+                    );
 
                     ui.separator();
 
@@ -444,12 +457,31 @@ impl App {
                             ui.add(
                                 egui::Slider::new(&mut self.sim_config.stiffness_scale, 0.1..=5.0)
                                     .logarithmic(true)
-                                    .text("Stiffness"),
+                                    .text("Adipose Stiffness"),
+                            );
+                            ui.add(
+                                egui::Slider::new(
+                                    &mut self.sim_config.dermal_membrane_scale,
+                                    0.0..=3.0,
+                                )
+                                .text("Dermal Membrane"),
                             );
                             ui.add(
                                 egui::Slider::new(&mut self.sim_config.damping_scale, 0.1..=5.0)
                                     .logarithmic(true)
                                     .text("Damping"),
+                            );
+                            ui.add(
+                                egui::Slider::new(&mut self.sim_config.chebyshev_rho, 0.0..=0.95)
+                                    .text("Chebyshev rho"),
+                            );
+                            ui.checkbox(
+                                &mut self.sim_config.adaptive_init,
+                                "Adaptive Init (Chen et al. 2024)",
+                            );
+                            ui.checkbox(
+                                &mut self.sim_config.gravity_preload_compensation,
+                                "Gravity Preload Comp. (Kim 2017)",
                             );
                             ui.add(
                                 egui::Slider::new(&mut self.sim_config.gravity[1], -20.0..=0.0)

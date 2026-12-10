@@ -11,7 +11,7 @@ use crate::vbd::VbdSolver;
 use anyhow::Result;
 use glam::{Mat4, Vec3};
 use rayon::prelude::*;
-use soft_core::BakedSoftBody;
+use soft_core::{BakedSoftBody, CapturePreset};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -26,11 +26,16 @@ pub enum SolverKind {
 #[derive(Debug, Clone)]
 pub struct SimConfig {
     pub solver: SolverKind,
+    pub preset: CapturePreset,
     pub dt: f32,
     pub substeps: usize,
     pub iterations: usize,
     pub stiffness_scale: f32,
     pub damping_scale: f32,
+    pub dermal_membrane_scale: f32,
+    pub chebyshev_rho: f32,
+    pub adaptive_init: bool,
+    pub gravity_preload_compensation: bool,
     pub gravity: [f32; 3],
     pub core_penetration_eps: f32,
     pub floor_y: f32,
@@ -40,11 +45,16 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             solver: SolverKind::Vbd,
+            preset: CapturePreset::Kim2017Dyna,
             dt: 1.0 / 60.0,
             substeps: 2,
-            iterations: 6,
+            iterations: 8,
             stiffness_scale: 1.0,
             damping_scale: 1.0,
+            dermal_membrane_scale: 1.0,
+            chebyshev_rho: 0.85,
+            adaptive_init: true,
+            gravity_preload_compensation: true,
             gravity: [0.0, -9.81, 0.0],
             core_penetration_eps: 0.002,
             floor_y: 0.0,
@@ -67,8 +77,10 @@ pub struct SoftTissueSim {
     pub mesh: FemMesh,
     pub vbd: VbdSolver,
     pub nedo: NedoSolver,
+    active_preset: CapturePreset,
     x: Vec<Vec3>,
     velocities: Vec<Vec3>,
+    prev_accel: Vec<Vec3>,
     inner_normals: Vec<Vec3>,
     positions_arr: Vec<[f32; 3]>,
     displacements: Vec<f32>,
@@ -100,14 +112,20 @@ impl SoftTissueSim {
             mesh,
             vbd,
             nedo,
+            active_preset: CapturePreset::default(),
             x,
             velocities: vec![Vec3::ZERO; n],
+            prev_accel: vec![Vec3::ZERO; n],
             inner_normals,
             positions_arr,
             displacements: vec![0.0; n],
             vertex_strains: vec![0.0; n],
             initialized_pose: false,
         }
+    }
+
+    pub fn active_preset(&self) -> CapturePreset {
+        self.active_preset
     }
 
     pub fn load_nedo_weights<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
@@ -123,6 +141,7 @@ impl SoftTissueSim {
             self.x[i] = Vec3::from_array(p);
             self.positions_arr[i] = p;
             self.velocities[i] = Vec3::ZERO;
+            self.prev_accel[i] = Vec3::ZERO;
             self.displacements[i] = 0.0;
             self.vertex_strains[i] = 0.0;
         }
@@ -150,6 +169,7 @@ impl SoftTissueSim {
         // On the very first step, align mesh to initial posed frame without inducing teleport velocity
         if !self.initialized_pose {
             self.x.copy_from_slice(&x_skinned);
+            self.mesh.skinned_targets.copy_from_slice(&x_skinned);
             self.inner_normals.copy_from_slice(&n_skinned);
             self.initialized_pose = true;
         }
@@ -175,11 +195,59 @@ impl SoftTissueSim {
             };
         }
 
+        // Apply capture preset live if changed, and sync dermal membrane scale
+        if config.preset != self.active_preset {
+            self.mesh.apply_preset(config.preset);
+            self.active_preset = config.preset;
+        }
+        self.mesh.membrane_scale = config.dermal_membrane_scale.max(0.0);
+        // Engage nonlinear collagen/fascial stiffening beyond physiological slack radius
+        self.mesh.fascial_stiffness = 2_500.0 * config.stiffness_scale.max(0.2);
+
         let substeps = config.substeps.max(1);
         let h = config.dt.max(1e-5) / (substeps as f32);
         let gravity = Vec3::from_array(config.gravity);
+        let mass_damping = self.mesh.membrane_params.mass_damping * config.damping_scale.max(0.0);
+        let vel_damp_factor = 1.0 / (1.0 + mass_damping * h);
+
+        // Precompute rest-pose gravity rotated by each unpinned vertex's skinned bone frame
+        // for Kim et al. (2017) gravity preload compensation.
+        let rest_gravity = Vec3::new(0.0, -9.81, 0.0);
+        let eff_gravity: Vec<Vec3> = if config.gravity_preload_compensation {
+            (0..n)
+                .into_par_iter()
+                .map(|v| {
+                    if self.mesh.is_pinned[v] || skin_mats.is_empty() {
+                        Vec3::ZERO
+                    } else {
+                        let sw = self.model.skin_weights[v];
+                        let mut rot_g = Vec3::ZERO;
+                        let mut w_sum = 0.0f32;
+                        for k in 0..4 {
+                            let w = sw.weights[k];
+                            if w > 1e-6 {
+                                let b = sw.bones[k] as usize;
+                                if b < skin_mats.len() {
+                                    rot_g += skin_mats[b].transform_vector3(rest_gravity) * w;
+                                    w_sum += w;
+                                }
+                            }
+                        }
+                        let g_rest_world = if w_sum > 1e-6 {
+                            rot_g / w_sum
+                        } else {
+                            rest_gravity
+                        };
+                        gravity - g_rest_world
+                    }
+                })
+                .collect()
+        } else {
+            vec![gravity; n]
+        };
 
         let x_pinned_start = self.x.clone();
+        let x_target_start = self.mesh.skinned_targets.clone();
         let n_start = self.inner_normals.clone();
         let mut x_tilde = vec![Vec3::ZERO; n];
         let mut last_prev_tets = Vec::new();
@@ -187,10 +255,12 @@ impl SoftTissueSim {
         for s in 0..substeps {
             let alpha = (s + 1) as f32 / (substeps as f32);
             let x_prev = self.x.clone();
+            let v_prev = self.velocities.clone();
             let prev_tets = self.mesh.snapshot_prev_state(&x_prev);
 
-            // Interpolate pinned kinematic vertices and inner normals smoothly across substeps
+            // Interpolate pinned kinematic vertices, skinned targets, and inner normals smoothly
             for v in 0..n {
+                self.mesh.skinned_targets[v] = x_target_start[v].lerp(x_skinned[v], alpha);
                 if self.mesh.is_pinned[v] {
                     self.x[v] = x_pinned_start[v].lerp(x_skinned[v], alpha);
                 }
@@ -204,11 +274,24 @@ impl SoftTissueSim {
                 };
             }
 
-            // Inertial prediction + warm start for unpinned vertices
+            // Inertial prediction + Chen et al. (2024) adaptive initialization for unpinned vertices
             for &v in &self.mesh.unpinned_verts {
-                let xt = x_prev[v] + self.velocities[v] * h + gravity * (h * h);
+                let v_damped = v_prev[v] * vel_damp_factor;
+                let g_v = eff_gravity[v];
+                let xt = x_prev[v] + v_damped * h + g_v * (h * h);
                 x_tilde[v] = xt;
-                self.x[v] = xt;
+
+                if config.adaptive_init {
+                    let g2 = g_v.length_squared();
+                    let a_factor = if g2 > 1e-6 {
+                        (self.prev_accel[v].dot(g_v) / g2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    self.x[v] = x_prev[v] + v_damped * h + g_v * (a_factor * h * h);
+                } else {
+                    self.x[v] = xt;
+                }
             }
 
             enforce_penetration_constraints(
@@ -222,7 +305,7 @@ impl SoftTissueSim {
 
             match config.solver {
                 SolverKind::Vbd => {
-                    self.vbd.solve(
+                    self.vbd.solve_accelerated(
                         &self.mesh,
                         &mut self.x,
                         &x_tilde,
@@ -234,6 +317,7 @@ impl SoftTissueSim {
                         config.damping_scale,
                         config.core_penetration_eps,
                         config.floor_y,
+                        config.chebyshev_rho,
                     );
                 }
                 SolverKind::Nedo => {
@@ -255,7 +339,7 @@ impl SoftTissueSim {
                 SolverKind::Rigid => unreachable!(),
             }
 
-            // Update velocities with safety clamp
+            // Update velocities & previous acceleration (for adaptive initialization)
             const MAX_VEL: f32 = 50.0;
             for v in 0..n {
                 let mut vel = (self.x[v] - x_prev[v]) / h;
@@ -263,6 +347,7 @@ impl SoftTissueSim {
                 if vlen2 > MAX_VEL * MAX_VEL {
                     vel *= MAX_VEL / vlen2.sqrt();
                 }
+                self.prev_accel[v] = (vel - v_prev[v]) / h;
                 self.velocities[v] = vel;
             }
 

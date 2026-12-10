@@ -549,3 +549,89 @@ fn test_soft_tissue_sim_public_api() {
     sim.reset();
     assert_eq!(sim.positions()[4], model.rest_positions[4]);
 }
+
+#[test]
+fn test_dermal_membrane_fd_and_chebyshev_vbd_presets() {
+    use soft_core::CapturePreset;
+    use soft_sim::fem::{membrane_edge_energy, membrane_edge_grad_hess};
+
+    let model = make_synthetic_soft_body();
+    let mesh = FemMesh::from_baked(&model);
+    assert!(
+        !mesh.membrane_edges.is_empty(),
+        "Expected outer dermal membrane edges to be constructed"
+    );
+
+    // 1. Finite-difference verification of dermal membrane edge gradient & Hessian under tension
+    let edge = mesh.membrane_edges[0];
+    let params = mesh.membrane_params;
+    let mut x: Vec<Vec3> = model
+        .rest_positions
+        .iter()
+        .map(|&p| Vec3::from_array(p))
+        .collect();
+    // Stretch strictly along edge direction + small transverse offset so len > rest_len (tension)
+    let edge_dir = (x[edge.v0] - x[edge.v1]).normalize();
+    x[edge.v0] += edge_dir * 0.02 + Vec3::new(0.003, 0.005, -0.004);
+
+    let (g, h) = membrane_edge_grad_hess(x[edge.v0], x[edge.v1], &edge, &params, 1.0);
+    let eps = 1e-4f32;
+    for axis in 0..3 {
+        let mut dir = Vec3::ZERO;
+        dir[axis] = eps;
+
+        let mut xp = x.clone();
+        let mut xm = x.clone();
+        xp[edge.v0] += dir;
+        xm[edge.v0] -= dir;
+
+        let ep = membrane_edge_energy(&xp, &edge, &params, 1.0);
+        let em = membrane_edge_energy(&xm, &edge, &params, 1.0);
+        let fd_g = (ep - em) / (2.0 * eps);
+        let denom = g[axis].abs().max(fd_g.abs()).max(1e-4);
+        assert!(
+            (g[axis] - fd_g).abs() / denom < 2e-2,
+            "Membrane grad axis {axis} mismatch: analytic={}, fd={fd_g}",
+            g[axis]
+        );
+
+        let (gp, _) = membrane_edge_grad_hess(xp[edge.v0], xp[edge.v1], &edge, &params, 1.0);
+        let (gm, _) = membrane_edge_grad_hess(xm[edge.v0], xm[edge.v1], &edge, &params, 1.0);
+        let fd_h = (gp - gm) / (2.0 * eps);
+        let h_col = h.col(axis);
+        for row in 0..3 {
+            let d = h_col[row].abs().max(fd_h[row].abs()).max(1e-3);
+            assert!(
+                (h_col[row] - fd_h[row]).abs() / d < 3e-2,
+                "Membrane Hessian ({row},{axis}) mismatch: analytic={}, fd={}",
+                h_col[row],
+                fd_h[row]
+            );
+        }
+    }
+
+    // 2. Verify all 4 real-capture presets step cleanly with Chebyshev VBD & gravity preload
+    let model_arc = Arc::new(model);
+    for preset in CapturePreset::ALL {
+        let mut sim = SoftTissueSim::new(model_arc.clone());
+        let cfg = SimConfig {
+            solver: SolverKind::Vbd,
+            preset,
+            iterations: 8,
+            chebyshev_rho: 0.85,
+            adaptive_init: true,
+            gravity_preload_compensation: true,
+            ..Default::default()
+        };
+        let mats = vec![glam::Mat4::IDENTITY];
+        let m0 = sim.step(&mats, &cfg);
+        assert!(m0.incremental_potential.is_finite());
+        assert_eq!(m0.inverted_tets, 0, "Preset {preset:?} produced inverted tets");
+        // With gravity preload compensation at upright rest, sag should be near zero!
+        assert!(
+            m0.max_displacement_cm < 0.05,
+            "Preset {preset:?} sagged {:.4} cm at upright rest despite gravity preload comp",
+            m0.max_displacement_cm
+        );
+    }
+}
