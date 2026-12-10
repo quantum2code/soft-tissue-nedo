@@ -409,25 +409,36 @@ impl BakedSoftBody {
         let f1 = &clip.frames[i1].skin_matrices;
         f0.iter()
             .zip(f1.iter())
-            .map(|(m0, m1)| {
+            .enumerate()
+            .map(|(b_idx, (m0, m1))| {
                 let a = Mat4::from_cols_array(m0);
                 let b = Mat4::from_cols_array(m1);
-                // Polar/TRS-friendly blend via decompose when valid, fallback to linear blend
-                let (s0, r0, t0) = a.to_scale_rotation_translation();
-                let (s1, r1, t1) = b.to_scale_rotation_translation();
-                let s = s0.lerp(s1, alpha);
-                let r = r0.slerp(if r0.dot(r1) < 0.0 { -r1 } else { r1 }, alpha);
-                let t = t0.lerp(t1, alpha);
-                if r.is_finite() && t.is_finite() {
-                    Mat4::from_scale_rotation_translation(s, r, t)
-                } else {
-                    Mat4::from_cols(
-                        a.x_axis.lerp(b.x_axis, alpha),
-                        a.y_axis.lerp(b.y_axis, alpha),
-                        a.z_axis.lerp(b.z_axis, alpha),
-                        a.w_axis.lerp(b.w_axis, alpha),
-                    )
+                // Interpolate in bone world-pose space (around each bone's true joint pivot!)
+                // rather than directly on composite `world_pose * inv_bind_world`, which causes
+                // severe chord-vs-arc lever-arm elongation on rapidly rotating extremities (fingers).
+                if let Some(bone) = self.bones.get(b_idx) {
+                    let inv_bind = Mat4::from_cols_array(&bone.inv_bind_world);
+                    let bind_world = inv_bind.inverse();
+                    if bind_world.is_finite() {
+                        let w0 = a * bind_world;
+                        let w1 = b * bind_world;
+                        let (s0, r0, t0) = w0.to_scale_rotation_translation();
+                        let (s1, r1, t1) = w1.to_scale_rotation_translation();
+                        let s = s0.lerp(s1, alpha);
+                        let r = r0.slerp(if r0.dot(r1) < 0.0 { -r1 } else { r1 }, alpha);
+                        let t = t0.lerp(t1, alpha);
+                        if r.is_finite() && t.is_finite() && s.is_finite() {
+                            let w_interp = Mat4::from_scale_rotation_translation(s, r, t);
+                            return w_interp * inv_bind;
+                        }
+                    }
                 }
+                Mat4::from_cols(
+                    a.x_axis.lerp(b.x_axis, alpha),
+                    a.y_axis.lerp(b.y_axis, alpha),
+                    a.z_axis.lerp(b.z_axis, alpha),
+                    a.w_axis.lerp(b.w_axis, alpha),
+                )
             })
             .collect()
     }
