@@ -113,6 +113,8 @@ struct App {
     xray_alpha: f32,
 
     playing: bool,
+    scrub_pending: bool,
+    step_once: bool,
     speed: f32,
     sim_time: f32,
     clip_duration: f32,
@@ -176,6 +178,8 @@ impl App {
             xray: false,
             xray_alpha: 0.36,
             playing: true,
+            scrub_pending: false,
+            step_once: false,
             speed: 1.0,
             sim_time: 0.0,
             clip_duration,
@@ -414,17 +418,38 @@ impl App {
                         MotionMode::VerticalBounce => 4.0,
                         MotionMode::Static => 1.0,
                     };
+                    let clip_fps = self
+                        .sim
+                        .model()
+                        .animations
+                        .first()
+                        .map(|c| c.fps.max(1.0))
+                        .unwrap_or(30.0);
+                    let total_frames = (scrub_max * clip_fps).round().max(1.0) as usize;
                     let mut t_ui = self.sim_time.rem_euclid(scrub_max);
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut t_ui, 0.0..=scrub_max)
-                                .text("Time (s)")
-                                .fixed_decimals(2),
-                        )
-                        .changed()
-                    {
+                    let cur_frame = ((t_ui * clip_fps).round() as usize).min(total_frames);
+                    let slider_resp = ui.add(
+                        egui::Slider::new(&mut t_ui, 0.0..=scrub_max)
+                            .text(format!("Time (f {cur_frame}/{total_frames})"))
+                            .fixed_decimals(2),
+                    );
+                    if slider_resp.changed() || slider_resp.dragged() {
                         self.sim_time = t_ui;
+                        self.scrub_pending = true;
                     }
+                    ui.horizontal(|ui| {
+                        let frame_dt = 1.0 / clip_fps;
+                        if ui.button("<< -1f").clicked() {
+                            self.playing = false;
+                            self.sim_time = (self.sim_time - frame_dt).rem_euclid(scrub_max);
+                            self.scrub_pending = true;
+                        }
+                        if ui.button("+1f >>").clicked() {
+                            self.playing = false;
+                            self.sim_time = (self.sim_time + frame_dt).rem_euclid(scrub_max);
+                            self.step_once = true;
+                        }
+                    });
 
                     ui.separator();
 
@@ -852,14 +877,27 @@ impl ApplicationHandler for App {
                 let inst_fps = 1.0 / raw_dt;
                 self.fps_ema = self.fps_ema * 0.90 + inst_fps * 0.10;
 
-                // Advance simulation
-                if self.playing {
+                // Advance simulation (or snap cleanly on timeline scrub / single-frame step)
+                if self.playing && !self.scrub_pending {
                     self.sim_time += raw_dt * self.speed;
                 }
                 let skin_mats = self.sample_skin_matrices();
-                if self.playing || self.poke_drag.is_some() {
+                if self.scrub_pending {
+                    // Reset velocity state so scrubbing to an arbitrary frame snaps cleanly
+                    // without inducing a teleportation velocity spike, then pose to `sim_time`.
+                    self.sim.reset();
                     let mut cfg = self.sim_config.clone();
-                    cfg.dt = (raw_dt * self.speed).clamp(1.0 / 240.0, 1.0 / 30.0);
+                    cfg.dt = 1.0 / 60.0;
+                    self.last_metrics = self.sim.step(&skin_mats, &cfg);
+                    self.scrub_pending = false;
+                } else if self.playing || self.step_once || self.poke_drag.is_some() {
+                    let mut cfg = self.sim_config.clone();
+                    cfg.dt = if self.step_once {
+                        1.0 / 30.0
+                    } else {
+                        (raw_dt * self.speed).clamp(1.0 / 240.0, 1.0 / 30.0)
+                    };
+                    self.step_once = false;
                     let metrics = self.sim.step(&skin_mats, &cfg);
                     let max_disp = metrics.max_displacement_cm;
                     let energy = metrics.incremental_potential;
