@@ -1,0 +1,14 @@
+[package]
+name = "soft_baker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+soft_core = { path = "../core" }
+glam.workspace = true
+anyhow.workspace = true
+flate2.workspace = true
+rayon.workspace = true
+env_logger.workspace = true
+log.workspace = true

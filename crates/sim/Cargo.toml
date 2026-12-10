@@ -1,0 +1,16 @@
+[package]
+name = "soft_sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+soft_core = { path = "../core" }
+glam = { workspace = true }
+rayon = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+bincode = { workspace = true }
+rand = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }

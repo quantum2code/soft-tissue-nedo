@@ -1,0 +1,346 @@
+use anyhow::Result;
+use glam::{Mat4, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufReader, BufWriter};
+use std::path::Path;
+
+/// Anatomical region classification following Kim et al. (SIGGRAPH 2017)
+/// for spatially varying soft-tissue stiffness and damping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AnatomicalRegion {
+    Abdomen = 0,
+    Chest = 1,
+    HipGlute = 2,
+    Thigh = 3,
+    UpperArm = 4,
+    Forearm = 5,
+    Shin = 6,
+    HeadNeck = 7,
+    HandFoot = 8,
+    Other = 9,
+}
+
+impl AnatomicalRegion {
+    pub fn from_group_name(name: &str) -> Self {
+        let lower = name.to_lowercase();
+        if lower.contains("abdomen") {
+            Self::Abdomen
+        } else if lower.contains("chest") || lower.contains("pectoral") || lower.contains("collar") {
+            Self::Chest
+        } else if lower.contains("hip") || lower.contains("pelvis") {
+            Self::HipGlute
+        } else if lower.contains("thigh") {
+            Self::Thigh
+        } else if lower.contains("shldr") || lower.contains("shoulder") || lower.contains("upperarm") {
+            Self::UpperArm
+        } else if lower.contains("forearm") {
+            Self::Forearm
+        } else if lower.contains("shin") {
+            Self::Shin
+        } else if lower.contains("head")
+            || lower.contains("neck")
+            || lower.contains("jaw")
+            || lower.contains("eye")
+            || lower.contains("tongue")
+            || lower.contains("ear")
+        {
+            Self::HeadNeck
+        } else if lower.contains("hand")
+            || lower.contains("foot")
+            || lower.contains("toe")
+            || lower.contains("thumb")
+            || lower.contains("index")
+            || lower.contains("mid")
+            || lower.contains("ring")
+            || lower.contains("pinky")
+            || lower.contains("carpal")
+            || lower.contains("metatarsal")
+        {
+            Self::HandFoot
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Default Young's modulus (Pa) and Poisson's ratio per anatomical region.
+    /// Soft fatty regions (abdomen, chest/pectoral, hips, thighs) have lower stiffness
+    /// so they exhibit realistic secondary jiggle; extremities/head are stiffer.
+    pub fn default_material(self) -> MaterialParams {
+        match self {
+            Self::Abdomen => MaterialParams {
+                youngs_modulus: 12_000.0,
+                poissons_ratio: 0.45,
+                density: 950.0,
+                rayleigh_damping: 0.008,
+            },
+            Self::Chest => MaterialParams {
+                youngs_modulus: 14_000.0,
+                poissons_ratio: 0.45,
+                density: 950.0,
+                rayleigh_damping: 0.008,
+            },
+            Self::HipGlute => MaterialParams {
+                youngs_modulus: 16_000.0,
+                poissons_ratio: 0.45,
+                density: 980.0,
+                rayleigh_damping: 0.009,
+            },
+            Self::Thigh => MaterialParams {
+                youngs_modulus: 20_000.0,
+                poissons_ratio: 0.44,
+                density: 1000.0,
+                rayleigh_damping: 0.009,
+            },
+            Self::UpperArm => MaterialParams {
+                youngs_modulus: 24_000.0,
+                poissons_ratio: 0.43,
+                density: 1000.0,
+                rayleigh_damping: 0.010,
+            },
+            Self::Forearm | Self::Shin => MaterialParams {
+                youngs_modulus: 45_000.0,
+                poissons_ratio: 0.42,
+                density: 1050.0,
+                rayleigh_damping: 0.012,
+            },
+            Self::HeadNeck | Self::HandFoot | Self::Other => MaterialParams {
+                youngs_modulus: 80_000.0,
+                poissons_ratio: 0.40,
+                density: 1050.0,
+                rayleigh_damping: 0.015,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct MaterialParams {
+    /// Young's modulus E in Pascals (N/m^2)
+    pub youngs_modulus: f32,
+    /// Poisson's ratio nu in [0, 0.49]
+    pub poissons_ratio: f32,
+    /// Mass density rho in kg/m^3
+    pub density: f32,
+    /// Stiffness-proportional Rayleigh damping coefficient
+    pub rayleigh_damping: f32,
+}
+
+impl MaterialParams {
+    /// Lamé parameters (mu, lambda) for Stable Neo-Hookean elasticity.
+    pub fn lame(&self, stiffness_scale: f32) -> (f32, f32) {
+        let e = (self.youngs_modulus * stiffness_scale).max(500.0);
+        let nu = self.poissons_ratio.clamp(0.05, 0.485);
+        let mu = e / (2.0 * (1.0 + nu));
+        let lambda = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+        (mu, lambda)
+    }
+}
+
+/// Up to 4 bone influences per vertex for Linear Blend Skinning (LBS).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct SkinWeight {
+    pub bones: [u16; 4],
+    pub weights: [f32; 4],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bone {
+    pub name: String,
+    pub parent: Option<usize>,
+    /// Local rest transform relative to parent
+    pub rest_local: [f32; 16],
+    /// Inverse bind-pose world matrix (maps mesh rest space -> bone local space)
+    pub inv_bind_world: [f32; 16],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnimationFrame {
+    /// World-space bone skinning matrices: `world_pose * inv_bind_world` per bone,
+    /// already in simulation meters (Y-up, feet at y ~= 0).
+    pub skin_matrices: Vec<[f32; 16]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnimationClip {
+    pub name: String,
+    pub fps: f32,
+    pub frames: Vec<AnimationFrame>,
+}
+
+/// Complete baked layered volumetric soft-tissue human model.
+///
+/// Vertex layout in `rest_positions` (all coordinates in **meters**, Y-up):
+/// - `[0 .. num_surface_verts)`: **Inner core** vertices (`base-g8.obj` SubD-0 cage).
+///   These are kinematically driven by skeletal LBS.
+/// - `[num_surface_verts .. 2 * num_surface_verts)`: **Outer skin** vertices (`fat-body-gen8.obj` SubD-0 cage).
+///   Outer vertices with `is_pinned[v] == false` are simulated dynamically by FEM / VBD / NeDO.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BakedSoftBody {
+    /// Number of vertices on each surface layer (inner core and outer skin have 1-to-1 correspondence).
+    pub num_surface_verts: usize,
+    /// Rest-pose 3D positions in meters (length = `2 * num_surface_verts`).
+    pub rest_positions: Vec<[f32; 3]>,
+    /// True for all inner-core vertices and for ultra-thin/rigid outer vertices (e.g., head/hands/feet).
+    pub is_pinned: Vec<bool>,
+    /// Tissue thickness (meters) per surface vertex (`|outer - inner|`).
+    pub surface_thickness: Vec<f32>,
+    /// Anatomical region per surface vertex.
+    pub surface_regions: Vec<AnatomicalRegion>,
+    /// Outward rest-pose surface normals on the inner core (length = `num_surface_verts`).
+    pub inner_rest_normals: Vec<[f32; 3]>,
+    /// Outer skin triangle indices (indexing into `[num_surface_verts .. 2 * num_surface_verts)`).
+    pub outer_triangles: Vec<[u32; 3]>,
+    /// Inner core triangle indices (indexing into `[0 .. num_surface_verts)`).
+    pub inner_triangles: Vec<[u32; 3]>,
+    /// Volumetric tetrahedral elements (indices into `rest_positions`), positively oriented.
+    pub tets: Vec<[u32; 4]>,
+    /// Anatomical region per tetrahedron.
+    pub tet_regions: Vec<AnatomicalRegion>,
+    /// Skinning weights per vertex (length = `2 * num_surface_verts`).
+    /// Outer vertices inherit their paired inner vertex's weights for kinematic target/rigid comparison.
+    pub skin_weights: Vec<SkinWeight>,
+    /// Skeleton hierarchy from `Joyful Jump.fbx`.
+    pub bones: Vec<Bone>,
+    /// Baked animation clips (e.g., `Joyful Jump`).
+    pub animations: Vec<AnimationClip>,
+}
+
+impl BakedSoftBody {
+    pub fn num_verts(&self) -> usize {
+        self.rest_positions.len()
+    }
+
+    pub fn save_to_file<P: AsRef<Path>>(&self, path: P) -> Result<()> {
+        let file = File::create(path)?;
+        let writer = BufWriter::new(file);
+        bincode::serialize_into(writer, self)?;
+        Ok(())
+    }
+
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let file = File::open(path)?;
+        let reader = BufReader::new(file);
+        let data = bincode::deserialize_from(reader)?;
+        Ok(data)
+    }
+
+    /// Evaluate interpolated bone skinning matrices at time `t_sec` (looping).
+    pub fn sample_skin_matrices(&self, clip_idx: usize, t_sec: f32) -> Vec<Mat4> {
+        let Some(clip) = self.animations.get(clip_idx) else {
+            return vec![Mat4::IDENTITY; self.bones.len().max(1)];
+        };
+        if clip.frames.is_empty() {
+            return vec![Mat4::IDENTITY; self.bones.len().max(1)];
+        }
+        let n = clip.frames.len();
+        if n == 1 {
+            return clip.frames[0]
+                .skin_matrices
+                .iter()
+                .map(|m| Mat4::from_cols_array(m))
+                .collect();
+        }
+        let duration = (n as f32) / clip.fps.max(1.0);
+        let t_wrapped = t_sec.rem_euclid(duration);
+        let f_pos = t_wrapped * clip.fps.max(1.0);
+        let i0 = (f_pos.floor() as usize) % n;
+        let i1 = (i0 + 1) % n;
+        let alpha = f_pos.fract();
+
+        let f0 = &clip.frames[i0].skin_matrices;
+        let f1 = &clip.frames[i1].skin_matrices;
+        f0.iter()
+            .zip(f1.iter())
+            .map(|(m0, m1)| {
+                let a = Mat4::from_cols_array(m0);
+                let b = Mat4::from_cols_array(m1);
+                // Polar/TRS-friendly blend via decompose when valid, fallback to linear blend
+                let (s0, r0, t0) = a.to_scale_rotation_translation();
+                let (s1, r1, t1) = b.to_scale_rotation_translation();
+                let s = s0.lerp(s1, alpha);
+                let r = r0.slerp(if r0.dot(r1) < 0.0 { -r1 } else { r1 }, alpha);
+                let t = t0.lerp(t1, alpha);
+                if r.is_finite() && t.is_finite() {
+                    Mat4::from_scale_rotation_translation(s, r, t)
+                } else {
+                    Mat4::from_cols(
+                        a.x_axis.lerp(b.x_axis, alpha),
+                        a.y_axis.lerp(b.y_axis, alpha),
+                        a.z_axis.lerp(b.z_axis, alpha),
+                        a.w_axis.lerp(b.w_axis, alpha),
+                    )
+                }
+            })
+            .collect()
+    }
+
+    /// Compute LBS-skinned position of vertex `v` given bone skinning matrices.
+    #[inline]
+    pub fn skin_vertex(&self, v: usize, skin_mats: &[Mat4]) -> Vec3 {
+        let p = Vec3::from_array(self.rest_positions[v]);
+        if skin_mats.is_empty() {
+            return p;
+        }
+        let sw = self.skin_weights[v];
+        let mut out = Vec3::ZERO;
+        let mut w_sum = 0.0f32;
+        for k in 0..4 {
+            let w = sw.weights[k];
+            if w > 1e-6 {
+                let b = sw.bones[k] as usize;
+                if b < skin_mats.len() {
+                    out += skin_mats[b].transform_point3(p) * w;
+                    w_sum += w;
+                }
+            }
+        }
+        if w_sum > 1e-6 {
+            out / w_sum
+        } else {
+            p
+        }
+    }
+
+    /// Compute LBS-skinned normal for inner core vertex `i` (`0 <= i < num_surface_verts`).
+    #[inline]
+    pub fn skin_inner_normal(&self, i: usize, skin_mats: &[Mat4]) -> Vec3 {
+        let n = Vec3::from_array(self.inner_rest_normals[i]);
+        if skin_mats.is_empty() {
+            return n;
+        }
+        let sw = self.skin_weights[i];
+        let mut out = Vec3::ZERO;
+        for k in 0..4 {
+            let w = sw.weights[k];
+            if w > 1e-6 {
+                let b = sw.bones[k] as usize;
+                if b < skin_mats.len() {
+                    out += skin_mats[b].transform_vector3(n) * w;
+                }
+            }
+        }
+        let len = out.length();
+        if len > 1e-6 {
+            out / len
+        } else {
+            n
+        }
+    }
+}
+
+/// Helper to build a synthetic vertical-bounce rigid transform for testing soft-tissue jiggle.
+pub fn synthetic_bounce_matrices(num_bones: usize, t_sec: f32) -> Vec<Mat4> {
+    // Periodic jump-and-land impulse (sharp deceleration at landing for dramatic jiggle)
+    let phase = (t_sec * 1.4).fract();
+    let y = if phase < 0.55 {
+        let u = phase / 0.55;
+        0.38 * 4.0 * u * (1.0 - u)
+    } else {
+        0.0
+    };
+    let tilt = (t_sec * 2.8).sin() * 0.04;
+    let m = Mat4::from_translation(Vec3::new(0.0, y, 0.0)) * Mat4::from_quat(Quat::from_rotation_z(tilt));
+    vec![m; num_bones.max(1)]
+}

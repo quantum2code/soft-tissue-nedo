@@ -1,0 +1,24 @@
+[package]
+name = "soft_app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "soft_app"
+path = "src/main.rs"
+
+[dependencies]
+soft_core = { path = "../core" }
+soft_sim = { path = "../sim" }
+glam.workspace = true
+bytemuck.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
+log.workspace = true
+wgpu = "23"
+winit = "0.30"
+egui = "0.30"
+egui-wgpu = "0.30"
+egui-winit = "0.30"
+pollster = "0.4"
