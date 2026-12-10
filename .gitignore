@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+*.bin
+*.softbody
+*.npz
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
