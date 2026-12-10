@@ -36,6 +36,7 @@ struct FitParams {
     e_dermal: f32,
     alpha_m: f32,
     beta_k: f32,
+    fascia_slip: f32,
 }
 
 impl FitParams {
@@ -46,6 +47,7 @@ impl FitParams {
             e_dermal: self.e_dermal.clamp(5_000.0, 120_000.0),
             alpha_m: self.alpha_m.clamp(0.1, 8.0),
             beta_k: self.beta_k.clamp(0.0005, 0.03),
+            fascia_slip: self.fascia_slip.clamp(0.0, 1.0),
         }
     }
 }
@@ -63,6 +65,8 @@ struct EvalResult {
     chest_peak_obs_cm: f32,
     chest_peak_sim_cm: f32,
     chest_corr: f32,
+    peak_slide_cm: f32,
+    avg_inv_tets: f32,
 }
 
 fn pearson_corr(a: &[f32], b: &[f32]) -> f32 {
@@ -111,6 +115,7 @@ fn evaluate(
     chest_verts: &[usize],
     params: FitParams,
     n_frames: usize,
+    iterations: usize,
 ) -> EvalResult {
     let mut sim = SoftTissueSim::new(model.clone());
     // Override per-tet materials and dermal membrane directly from candidate FitParams
@@ -138,13 +143,14 @@ fn evaluate(
 
     let cfg = SimConfig {
         solver: SolverKind::Vbd,
-        preset: CapturePreset::Kim2017Dyna,
+        preset: CapturePreset::default(),
         dt: 1.0 / seq.fps.max(1.0),
         substeps: 2,
-        iterations: 6,
+        iterations,
         stiffness_scale: 1.0,
         damping_scale: 1.0,
         dermal_membrane_scale: 1.0,
+        fascia_slip: params.fascia_slip,
         chebyshev_rho: 0.80,
         adaptive_init: true,
         gravity_preload_compensation: true,
@@ -154,11 +160,15 @@ fn evaluate(
     let num_bones = model.bones.len().max(1);
     let mut sim_abd_y = Vec::with_capacity(n_frames);
     let mut sim_chest_y = Vec::with_capacity(n_frames);
+    let mut peak_slide_cm = 0.0f32;
+    let mut inv_tet_sum = 0usize;
 
     for f in 0..n_frames {
         let m = rigid_mats[f];
         let mats = vec![m; num_bones];
-        sim.step(&mats, &cfg);
+        let metrics = sim.step(&mats, &cfg);
+        peak_slide_cm = peak_slide_cm.max(metrics.max_slide_cm);
+        inv_tet_sum += metrics.inverted_tets;
 
         let pos = sim.positions();
         let inv_r = inv_rotations[f];
@@ -240,6 +250,8 @@ fn evaluate(
         chest_peak_obs_cm: peak_obs_c * 100.0,
         chest_peak_sim_cm: peak_sim_c * 100.0,
         chest_corr: corr_c,
+        peak_slide_cm,
+        avg_inv_tets: inv_tet_sum as f32 / n_frames.max(1) as f32,
     }
 }
 
@@ -310,12 +322,48 @@ fn main() -> Result<()> {
         chest_verts.len()
     );
 
+    // Baseline comparison: previous bonded-core fit with fascia_slip=0.0
+    let search_frames = n_frames.min(100);
+    let search_iters = 6usize;
+    let prev_bonded = FitParams {
+        e_abdomen: 754.0,
+        e_chest: 3_718.0,
+        e_dermal: 59_700.0,
+        alpha_m: 0.50,
+        beta_k: 0.0017,
+        fascia_slip: 0.0,
+    };
+    let prev_res = evaluate(
+        &model,
+        seq,
+        &rigid_mats,
+        &inv_rotations,
+        &abd_verts,
+        &chest_verts,
+        prev_bonded,
+        n_frames,
+        8,
+    );
+    println!(
+        "Bonded0  | loss={:.4} | Abd RMS={:.2}/{:.2}cm (r={:.2}) | Chest RMS={:.2}/{:.2}cm (r={:.2}) | inv={:.1}",
+        prev_res.loss,
+        prev_res.abd_rms_sim_cm,
+        prev_res.abd_rms_obs_cm,
+        prev_res.abd_corr,
+        prev_res.chest_rms_sim_cm,
+        prev_res.chest_rms_obs_cm,
+        prev_res.chest_corr,
+        prev_res.avg_inv_tets,
+    );
+
+    // Start 6-parameter joint search from physiological adipose + smooth sliding fascia
     let init = FitParams {
-        e_abdomen: 1_800.0,
-        e_chest: 2_000.0,
-        e_dermal: 25_000.0,
-        alpha_m: 1.2,
-        beta_k: 0.004,
+        e_abdomen: 1_200.0,
+        e_chest: 3_600.0,
+        e_dermal: 55_000.0,
+        alpha_m: 0.60,
+        beta_k: 0.0020,
+        fascia_slip: 0.55,
     };
 
     let mut best_p = init;
@@ -327,23 +375,29 @@ fn main() -> Result<()> {
         &abd_verts,
         &chest_verts,
         best_p,
-        n_frames,
+        search_frames,
+        search_iters,
     );
     println!(
-        "Initial  | loss={:.4} | Abd RMS={:.2}/{:.2}cm (r={:.2}) | Chest RMS={:.2}/{:.2}cm (r={:.2})",
+        "Initial  | loss={:.4} | slip={:.2} | Abd RMS={:.2}/{:.2}cm (r={:.2}) | Chest RMS={:.2}/{:.2}cm (r={:.2}) | slide={:.2}cm inv={:.1}",
         best_r.loss,
+        best_p.fascia_slip,
         best_r.abd_rms_sim_cm,
         best_r.abd_rms_obs_cm,
         best_r.abd_corr,
         best_r.chest_rms_sim_cm,
         best_r.chest_rms_obs_cm,
         best_r.chest_corr,
+        best_r.peak_slide_cm,
+        best_r.avg_inv_tets,
     );
 
-    // Multi-scale coordinate pattern search over the 5 physical parameters (log-space multipliers)
-    let scales = [0.50f32, 0.25, 0.12];
-    for (round, &step) in scales.iter().enumerate() {
-        for dim in 0..5 {
+    // Multi-scale coordinate pattern search over all 6 physical parameters
+    // (log-space multipliers for moduli/damping, linear steps for fascia_slip in [0, 1])
+    let scales = [(0.45f32, 0.20f32), (0.22, 0.10), (0.10, 0.05)];
+    for (round, &(step, slip_step)) in scales.iter().enumerate() {
+        // Optimize fascia_slip first each round so moduli adapt cleanly to the slip regime
+        for dim in [5, 0, 1, 2, 3, 4] {
             let mut improved = false;
             for &dir in &[1.0f32, -1.0f32] {
                 let mult = (step * dir).exp();
@@ -354,9 +408,13 @@ fn main() -> Result<()> {
                     2 => cand.e_dermal *= mult,
                     3 => cand.alpha_m *= mult,
                     4 => cand.beta_k *= mult,
+                    5 => cand.fascia_slip += slip_step * dir,
                     _ => unreachable!(),
                 }
                 cand = cand.clamp();
+                if dim == 5 && (cand.fascia_slip - best_p.fascia_slip).abs() < 1e-4 {
+                    continue;
+                }
                 let res = evaluate(
                     &model,
                     seq,
@@ -365,14 +423,15 @@ fn main() -> Result<()> {
                     &abd_verts,
                     &chest_verts,
                     cand,
-                    n_frames,
+                    search_frames,
+                    search_iters,
                 );
                 if res.loss < best_r.loss {
                     best_p = cand;
                     best_r = res;
                     improved = true;
                     println!(
-                        "R{} d{}    | loss={:.4} | E_abd={:.0} E_ch={:.0} E_derm={:.0} aM={:.2} bK={:.4} | Abd={:.2}/{:.2}cm(r={:.2}) Ch={:.2}/{:.2}cm(r={:.2})",
+                        "R{} d{}    | loss={:.4} | E_abd={:.0} E_ch={:.0} E_derm={:.0} aM={:.2} bK={:.4} slip={:.2} | Abd={:.2}/{:.2}cm(r={:.2}) Ch={:.2}/{:.2}cm(r={:.2}) | slide={:.2}cm",
                         round + 1,
                         dim,
                         best_r.loss,
@@ -381,12 +440,14 @@ fn main() -> Result<()> {
                         best_p.e_dermal,
                         best_p.alpha_m,
                         best_p.beta_k,
+                        best_p.fascia_slip,
                         best_r.abd_rms_sim_cm,
                         best_r.abd_rms_obs_cm,
                         best_r.abd_corr,
                         best_r.chest_rms_sim_cm,
                         best_r.chest_rms_obs_cm,
                         best_r.chest_corr,
+                        best_r.peak_slide_cm,
                     );
                     break;
                 }
@@ -395,27 +456,43 @@ fn main() -> Result<()> {
         }
     }
 
-    println!("\n=== DFAUST Calibrated VBD Parameters ({seq_name}) ===");
+    // Final full-horizon verification matching live soft_app (140 frames, 8 VBD iters)
+    let final_r = evaluate(
+        &model,
+        seq,
+        &rigid_mats,
+        &inv_rotations,
+        &abd_verts,
+        &chest_verts,
+        best_p,
+        n_frames,
+        8,
+    );
+
+    println!("\n=== DFAUST Calibrated VBD + Sliding Fascia Parameters ({seq_name}) ===");
     println!("  Abdomen E       : {:.0} Pa", best_p.e_abdomen);
     println!("  Chest E         : {:.0} Pa", best_p.e_chest);
     println!("  Dermal Membrane : {:.0} Pa (t = 1.6 mm)", best_p.e_dermal);
     println!("  Rayleigh alpha_M: {:.3} 1/s", best_p.alpha_m);
     println!("  Rayleigh beta_K : {:.5} s", best_p.beta_k);
+    println!("  Fascia Slip     : {:.3}", best_p.fascia_slip);
+    println!("  Peak Slide      : {:.2} cm | Avg Inv Tets: {:.1}", final_r.peak_slide_cm, final_r.avg_inv_tets);
+    println!("  Loss (140f/8it) : {:.4} (vs bonded baseline {:.4})", final_r.loss, prev_res.loss);
     println!(
         "  Abdomen Match   : sim RMS={:.2}cm (obs {:.2}cm), peak={:.2}cm (obs {:.2}cm), corr r={:.3}",
-        best_r.abd_rms_sim_cm,
-        best_r.abd_rms_obs_cm,
-        best_r.abd_peak_sim_cm,
-        best_r.abd_peak_obs_cm,
-        best_r.abd_corr
+        final_r.abd_rms_sim_cm,
+        final_r.abd_rms_obs_cm,
+        final_r.abd_peak_sim_cm,
+        final_r.abd_peak_obs_cm,
+        final_r.abd_corr
     );
     println!(
         "  Chest Match     : sim RMS={:.2}cm (obs {:.2}cm), peak={:.2}cm (obs {:.2}cm), corr r={:.3}",
-        best_r.chest_rms_sim_cm,
-        best_r.chest_rms_obs_cm,
-        best_r.chest_peak_sim_cm,
-        best_r.chest_peak_obs_cm,
-        best_r.chest_corr
+        final_r.chest_rms_sim_cm,
+        final_r.chest_rms_obs_cm,
+        final_r.chest_peak_sim_cm,
+        final_r.chest_peak_obs_cm,
+        final_r.chest_corr
     );
 
     Ok(())

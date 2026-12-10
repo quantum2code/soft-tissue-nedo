@@ -69,7 +69,7 @@ pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [
 fn region_fascia_attachment(region: AnatomicalRegion) -> f32 {
     match region {
         AnatomicalRegion::Abdomen => 0.15,
-        AnatomicalRegion::Chest => 0.20,
+        AnatomicalRegion::Chest => 0.35,
         AnatomicalRegion::Thigh => 0.22,
         AnatomicalRegion::HipGlute => 0.25,
         AnatomicalRegion::UpperArm => 0.28,
@@ -325,11 +325,12 @@ impl SlidingFascia {
     }
 
     /// Tangential spring stiffness factor given user `fascia_slip` in `[0.0, 1.0]`.
+    /// Smooth log-linear compliance: `slip=0` -> near-bonded (`200_000`), `slip=0.5` -> `20_000`, `slip=1.0` -> `2_000`.
     #[inline]
     pub fn tangent_stiffness(mass: f32, attachment: f32, fascia_slip: f32) -> f32 {
         let slip = fascia_slip.clamp(0.0, 1.0);
-        let s = 1.0 - 0.88 * slip;
-        TANGENT_STIFFNESS_FACTOR * mass.max(1e-4) * attachment * (s * s)
+        let factor = 200_000.0 * 10.0f32.powf(-2.0 * slip);
+        factor * mass.max(1e-4) * attachment
     }
 
     /// Bounded local mesh walk on the skinned inner core starting from `start_tri`.

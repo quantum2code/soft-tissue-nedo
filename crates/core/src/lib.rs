@@ -89,8 +89,9 @@ pub struct DermalMembraneParams {
 /// real 4D captures (MPI-IS DFAUST / Dyna / Kim et al. SIGGRAPH 2017) and in-vivo biomechanics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum CapturePreset {
-    /// Directly calibrated against MPI-IS DFAUST 60 fps 4D registrations (`50004_jiggle_on_toes`):
-    /// E_abd = 754 Pa, E_chest = 3.72 kPa, dermis = 60 kPa (1.6 mm), alpha_M = 0.50, beta_K = 0.0017.
+    /// Directly calibrated against MPI-IS DFAUST 60 fps 4D registrations (`50004_jiggle_on_toes`)
+    /// with sliding superficial fascia enabled:
+    /// E_abd = 556 Pa, E_chest = 3.60 kPa, dermis = 25.5 kPa (1.6 mm), alpha_M = 1.30, beta_K = 0.00093, slip = 0.20.
     #[default]
     DfaustCalibrated,
     /// Kim et al. (SIGGRAPH 2017) "Data-Driven Physics for Human Soft Tissue Animation"
@@ -127,7 +128,7 @@ impl CapturePreset {
 
     pub fn summary(self) -> &'static str {
         match self {
-            Self::DfaustCalibrated => "E_abd=0.75 kPa, E_ch=3.7 kPa, dermis=60 kPa, aM=0.50 (DFAUST fit)",
+            Self::DfaustCalibrated => "E_abd=0.56 kPa, E_ch=3.6 kPa, dermis=25.5 kPa, slip=0.20 (DFAUST+fascia)",
             Self::Kim2017Dyna => "E=1.8-7.0 kPa, nu=0.38, dermis=25 kPa (SIGGRAPH 2017 Dyna fit)",
             Self::BiomechAdiposeDermis => "E=1.5-4.5 kPa, nu=0.45, dermis=60 kPa (in-vivo biomechanics)",
             Self::DynaHighBmi => "E=1.1-2.8 kPa, nu=0.42, dermis=18 kPa (high-BMI inertia)",
@@ -135,12 +136,22 @@ impl CapturePreset {
         }
     }
 
+    pub fn default_fascia_slip(self) -> f32 {
+        match self {
+            Self::DfaustCalibrated => 0.20,
+            Self::Kim2017Dyna => 0.30,
+            Self::BiomechAdiposeDermis => 0.35,
+            Self::DynaHighBmi => 0.45,
+            Self::AthleticTensed => 0.15,
+        }
+    }
+
     pub fn dermal_membrane(self) -> DermalMembraneParams {
         match self {
             Self::DfaustCalibrated => DermalMembraneParams {
-                youngs_modulus: 59_700.0,
+                youngs_modulus: 25_466.0,
                 thickness: 0.0016,
-                mass_damping: 0.50,
+                mass_damping: 1.30,
                 compression_ratio: 0.22,
             },
             Self::Kim2017Dyna => DermalMembraneParams {
@@ -174,11 +185,11 @@ impl CapturePreset {
         match self {
             Self::DfaustCalibrated => {
                 let e = match region {
-                    AnatomicalRegion::Abdomen => 754.0,
-                    AnatomicalRegion::Chest => 3_718.0,
-                    AnatomicalRegion::HipGlute => 1_250.0,
-                    AnatomicalRegion::Thigh => 1_800.0,
-                    AnatomicalRegion::UpperArm => 3_200.0,
+                    AnatomicalRegion::Abdomen => 556.0,
+                    AnatomicalRegion::Chest => 3_600.0,
+                    AnatomicalRegion::HipGlute => 1_150.0,
+                    AnatomicalRegion::Thigh => 1_700.0,
+                    AnatomicalRegion::UpperArm => 3_100.0,
                     AnatomicalRegion::Forearm | AnatomicalRegion::Shin => 5_500.0,
                     AnatomicalRegion::HeadNeck
                     | AnatomicalRegion::HandFoot
@@ -188,7 +199,7 @@ impl CapturePreset {
                     youngs_modulus: e,
                     poissons_ratio: 0.40,
                     density: 930.0,
-                    rayleigh_damping: 0.0017,
+                    rayleigh_damping: 0.00093,
                 }
             }
             Self::Kim2017Dyna => {

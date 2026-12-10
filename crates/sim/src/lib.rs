@@ -56,7 +56,7 @@ impl Default for SimConfig {
             stiffness_scale: 1.0,
             damping_scale: 1.0,
             dermal_membrane_scale: 1.0,
-            fascia_slip: 0.65,
+            fascia_slip: CapturePreset::default().default_fascia_slip(),
             chebyshev_rho: 0.80,
             adaptive_init: true,
             gravity_preload_compensation: true,

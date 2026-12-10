@@ -463,6 +463,7 @@ impl App {
 
                     // --- Real-Capture Material Preset ---
                     ui.label(egui::RichText::new("Capture Material Preset").strong());
+                    let prev_preset = self.sim_config.preset;
                     egui::ComboBox::from_id_salt("capture_preset_combo")
                         .selected_text(self.sim_config.preset.label())
                         .width(ui.available_width() - 8.0)
@@ -475,6 +476,9 @@ impl App {
                                 );
                             }
                         });
+                    if self.sim_config.preset != prev_preset {
+                        self.sim_config.fascia_slip = self.sim_config.preset.default_fascia_slip();
+                    }
                     ui.label(
                         egui::RichText::new(self.sim_config.preset.summary())
                             .small()
